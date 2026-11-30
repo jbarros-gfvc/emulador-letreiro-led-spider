@@ -176,11 +176,15 @@ fn receive_loop<T: Read + Write + ?Sized>(
         match stream.read(&mut bytes) {
             Ok(0) => break,
             Ok(count) => for decoded in decoder.push(&bytes[..count]) {
-                let (accepted, log) = match decoded {
-                    Err(error) => (false, format!("Quadro rejeitado: {error:?}")),
-                    Ok(frame) => process_frame(frame, panel_address, events),
+                let (_accepted, log, response_bytes) = match decoded {
+                    Err(error) => (false, format!("Quadro rejeitado: {error:?}"), vec![protocol::NAK]),
+                    Ok(frame) => {
+                        let (accepted, log) = process_frame(&frame, panel_address, events);
+                        let resp = protocol::build_response(&frame.kind, frame.command, accepted);
+                        (accepted, log, resp)
+                    }
                 };
-                if let Err(error) = stream.write_all(&[protocol::response(accepted)]) {
+                if let Err(error) = stream.write_all(&response_bytes) {
                     let _ = events.send(WorkerEvent::Status(format!("Falha ao responder: {error}")));
                     return;
                 }
@@ -195,7 +199,7 @@ fn receive_loop<T: Read + Write + ?Sized>(
     }
 }
 
-fn process_frame(frame: Frame, panel_address: u8, events: &Sender<WorkerEvent>) -> (bool, String) {
+fn process_frame(frame: &Frame, panel_address: u8, events: &Sender<WorkerEvent>) -> (bool, String) {
     if frame.destination != panel_address {
         return (false, format!("Destino {:02X} diferente do painel {:02X}.", frame.destination, panel_address));
     }
@@ -205,13 +209,12 @@ fn process_frame(frame: Frame, panel_address: u8, events: &Sender<WorkerEvent>) 
                 let _ = events.send(WorkerEvent::ShowMessage { text, repetitions });
                 (true, "QuickMessage aceito (CMD 82h).".to_owned())
             }
-            None => (false, "QuickMessage sem byte de duração válido.".to_owned()),
+            None => (false, "QuickMessage sem dados de mensagem.".to_owned()),
         },
-        CMD_OUT_QUICK_MESSAGE if frame.data.is_empty() => {
+        CMD_OUT_QUICK_MESSAGE => {
             let _ = events.send(WorkerEvent::ClearQuickMessage);
             (true, "OutQuickMessage aceito; mensagem rápida encerrada.".to_owned())
         }
-        CMD_OUT_QUICK_MESSAGE => (false, "OutQuickMessage deve ter NCHAR = 0.".to_owned()),
         other => (false, format!("Comando {other:02X}h não implementado; NAK enviado.")),
     }
 }
