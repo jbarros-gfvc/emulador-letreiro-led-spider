@@ -1,0 +1,12 @@
+{
+  "transport": "Serial",
+  "panel_address": 1,
+  "serial_port": "COM1",
+  "baud_rate": 4800,
+  "data_bits": "Eight",
+  "parity": "None",
+  "stop_bits": "One",
+  "tcp_bind_ip": "0.0.0.0",
+  "tcp_port": 5000,
+  "panel_color": "Vermelho"
+}
