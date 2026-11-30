@@ -7,6 +7,9 @@ pub const ACK: u8 = 0x06;
 pub const NAK: u8 = 0x15;
 pub const CMD_QUICK_MESSAGE: u8 = 0x82;
 pub const CMD_OUT_QUICK_MESSAGE: u8 = 0x83;
+pub const CMD_INSTANT_QUICK_MESSAGE_RESTART: u8 = 0x92;
+pub const CMD_INSTANT_QUICK_MESSAGE: u8 = 0xA2;
+pub const CMD_SET_CLOCK: u8 = 0x88;
 
 pub const MAX_BCC_DATA_LENGTH: usize = 240;
 pub const MAX_CRC_DATA_LENGTH: usize = 1024;
@@ -351,5 +354,30 @@ mod tests {
 
         let resp = build_response(&frame.kind, frame.command, true);
         assert_eq!(resp, vec![0x06]);
+    }
+
+    #[test]
+    fn test_cmd_a2_instant_message() {
+        let mut decoder = FrameDecoder::default();
+        let payload = b"URGENTE";
+        let mut raw = vec![
+            SOH, STX, 0x50, 0x01, 0x01, 0xAA, 0x00, 0x01, CMD_INSTANT_QUICK_MESSAGE, 0x01, 0x01,
+            0x00, payload.len() as u8,
+        ];
+        raw.extend_from_slice(payload);
+        raw.push(ETX);
+        let crc = crc16(&raw);
+        raw.push((crc >> 8) as u8);
+        raw.push((crc & 0xFF) as u8);
+
+        let frames = decoder.push(&raw);
+        assert_eq!(frames.len(), 1);
+        let frame = frames[0].as_ref().unwrap();
+        assert_eq!(frame.command, CMD_INSTANT_QUICK_MESSAGE);
+        let resp = build_response(&frame.kind, frame.command, true);
+        assert_eq!(resp.len(), 17);
+        assert_eq!(resp[8], CMD_INSTANT_QUICK_MESSAGE);
+        assert_eq!(resp[13], ACK);
+        assert_eq!(crc16(&resp), 0x0000);
     }
 }

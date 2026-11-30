@@ -1,6 +1,9 @@
 //! Adaptadores de transporte para a mesma máquina de protocolo.
 
-use crate::protocol::{self, CMD_OUT_QUICK_MESSAGE, CMD_QUICK_MESSAGE, Frame, FrameDecoder};
+use crate::protocol::{
+    self, CMD_INSTANT_QUICK_MESSAGE, CMD_INSTANT_QUICK_MESSAGE_RESTART, CMD_OUT_QUICK_MESSAGE,
+    CMD_QUICK_MESSAGE, CMD_SET_CLOCK, Frame, FrameDecoder,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -204,16 +207,27 @@ fn process_frame(frame: &Frame, panel_address: u8, events: &Sender<WorkerEvent>)
         return (false, format!("Destino {:02X} diferente do painel {:02X}.", frame.destination, panel_address));
     }
     match frame.command {
-        CMD_QUICK_MESSAGE => match protocol::quick_message_text(&frame.data) {
-            Some((text, repetitions)) => {
-                let _ = events.send(WorkerEvent::ShowMessage { text, repetitions });
-                (true, "QuickMessage aceito (CMD 82h).".to_owned())
+        CMD_QUICK_MESSAGE | CMD_INSTANT_QUICK_MESSAGE | CMD_INSTANT_QUICK_MESSAGE_RESTART => {
+            match protocol::quick_message_text(&frame.data) {
+                Some((text, repetitions)) => {
+                    let _ = events.send(WorkerEvent::ShowMessage { text, repetitions });
+                    let cmd_name = match frame.command {
+                        CMD_QUICK_MESSAGE => "QuickMessage (82h)",
+                        CMD_INSTANT_QUICK_MESSAGE => "InstantQuickMessage (A2h)",
+                        CMD_INSTANT_QUICK_MESSAGE_RESTART => "InstantQuickMessageRestart (92h)",
+                        _ => "Mensagem",
+                    };
+                    (true, format!("{cmd_name} aceito."))
+                }
+                None => (false, format!("Comando {:02X}h sem dados de mensagem válidos.", frame.command)),
             }
-            None => (false, "QuickMessage sem dados de mensagem.".to_owned()),
-        },
+        }
         CMD_OUT_QUICK_MESSAGE => {
             let _ = events.send(WorkerEvent::ClearQuickMessage);
             (true, "OutQuickMessage aceito; mensagem rápida encerrada.".to_owned())
+        }
+        CMD_SET_CLOCK => {
+            (true, "SetClock aceito (CMD 88h).".to_owned())
         }
         other => (false, format!("Comando {other:02X}h não implementado; NAK enviado.")),
     }
