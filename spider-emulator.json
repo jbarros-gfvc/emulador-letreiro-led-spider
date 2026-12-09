@@ -8,5 +8,5 @@
   "stop_bits": "One",
   "tcp_bind_ip": "127.0.0.1",
   "tcp_port": 2101,
-  "panel_color": "Vermelho"
+  "panel_color": "Tricolor (RGY)"
 }
