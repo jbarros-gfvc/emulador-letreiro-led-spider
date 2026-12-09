@@ -3,7 +3,7 @@
 use crate::protocol::{
     self, CMD_CLEAR_SLOTS, CMD_FULL_MESSAGE, CMD_INSTANT_QUICK_MESSAGE,
     CMD_INSTANT_QUICK_MESSAGE_RESTART, CMD_OUT_QUICK_MESSAGE, CMD_QUICK_MESSAGE, CMD_SET_CLOCK,
-    Frame, FrameDecoder, FrameKind,
+    DisplayMessage, Frame, FrameDecoder, FrameKind,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -62,7 +62,7 @@ impl Default for EmulatorConfig {
 pub enum WorkerEvent {
     Status(String),
     Log(String),
-    ShowMessage { text: String, repetitions: u8 },
+    ShowMessage(DisplayMessage),
     ClearQuickMessage,
     Finished,
 }
@@ -225,8 +225,10 @@ fn process_frame(frame: &Frame, panel_address: u8, events: &Sender<WorkerEvent>)
         | CMD_INSTANT_QUICK_MESSAGE
         | CMD_INSTANT_QUICK_MESSAGE_RESTART
         | CMD_FULL_MESSAGE => match protocol::decode_message(frame) {
-            Some((text, repetitions)) => {
-                let _ = events.send(WorkerEvent::ShowMessage { text: text.clone(), repetitions });
+            Some(msg) => {
+                let text_preview = msg.plain_text.clone();
+                let font_label = msg.primary_font_label();
+                let _ = events.send(WorkerEvent::ShowMessage(msg));
                 let cmd_name = match frame.command {
                     CMD_QUICK_MESSAGE => "QuickMessage (82h)",
                     CMD_INSTANT_QUICK_MESSAGE => "InstantQuickMessage (A2h)",
@@ -234,7 +236,7 @@ fn process_frame(frame: &Frame, panel_address: u8, events: &Sender<WorkerEvent>)
                     CMD_FULL_MESSAGE => "FullMessage (52h)",
                     _ => "Mensagem",
                 };
-                (true, format!("{cmd_name} aceito -> \"{text}\""))
+                (true, format!("{cmd_name} aceito [{font_label}] -> \"{text_preview}\""))
             }
             None => (false, format!("Comando {:02X}h sem dados de mensagem válidos.", frame.command)),
         },

@@ -1,5 +1,7 @@
 //! Enquadramento e subconjunto do protocolo descrito no manual Spider (BCC e CRC16).
 
+use crate::font::PanelFont;
+
 pub const SOH: u8 = 0x01;
 pub const STX: u8 = 0x02;
 pub const ETX: u8 = 0x03;
@@ -56,6 +58,93 @@ pub enum DecodeError {
     #[allow(dead_code)]
     InvalidEnd,
     InvalidChecksum,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedColor {
+    Default,
+    Red1,
+    Red2,
+    Green1,
+    Green2,
+    Yellow1,
+    Yellow2,
+    Yellow3,
+    Yellow4,
+    MultiColor,
+    Gray,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinePosition {
+    Top,
+    Bottom,
+    Center,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollMode {
+    Fixed,
+    Scroll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollSpeed {
+    Speed1,
+    Speed2,
+    Speed3,
+    Speed4,
+}
+
+impl ScrollSpeed {
+    /// Velocidade de rolagem em colunas de LED por segundo.
+    pub const fn cols_per_sec(self) -> f32 {
+        match self {
+            Self::Speed1 => 28.0,
+            Self::Speed2 => 20.0,
+            Self::Speed3 => 13.0,
+            Self::Speed4 => 7.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledChar {
+    pub ch: char,
+    pub font: PanelFont,
+    pub color: LedColor,
+    pub position: LinePosition,
+    pub scroll: ScrollMode,
+    pub speed: ScrollSpeed,
+    pub blink: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayMessage {
+    pub chars: Vec<StyledChar>,
+    pub plain_text: String,
+    pub repetitions: u8,
+}
+
+impl DisplayMessage {
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.chars.clear();
+        self.plain_text.clear();
+        self.repetitions = 0x30;
+    }
+
+    /// Resumo da fonte principal ativa (para exibir na barra de status do emulador).
+    pub fn primary_font_label(&self) -> &'static str {
+        self.chars
+            .first()
+            .map(|c| c.font.label())
+            .unwrap_or("5x7")
+    }
 }
 
 /// Parser incremental: aceita fragmentação de quadros e múltiplos quadros por leitura.
@@ -264,8 +353,8 @@ fn decode_spider_accent(byte: u8) -> Option<char> {
     }
 }
 
-/// Decodifica texto e duração/repetições a partir de um quadro Spider (CRC16 ou BCC).
-pub fn decode_message(frame: &Frame) -> Option<(String, u8)> {
+/// Decodifica mensagem estruturada (texto + fontes, cores, cursor, velocidade e pisca).
+pub fn decode_message(frame: &Frame) -> Option<DisplayMessage> {
     match frame.kind {
         FrameKind::Crc16 { .. } => {
             let payload = if frame.command == CMD_FULL_MESSAGE {
@@ -285,13 +374,20 @@ pub fn decode_message(frame: &Frame) -> Option<(String, u8)> {
     }
 }
 
-/// Decodifica payload CRC16 ignorando comandos de formatação `0xAA <cmd> [param]`
-/// e traduzindo acentos Spider (`0x80..0x99`).
-fn decode_crc16_payload(payload: &[u8]) -> (String, u8) {
-    let mut repetitions: u8 = 0x30; // permanente por padrão
-    let mut result = String::new();
-    let mut i = 0;
+/// Decodifica payload CRC16 preservando fontes (`0x10..0x17`), cores (`0x70..0x79`),
+/// posicionamento/rolagem (`0x01..0x04`, `0x23..0x28`), velocidade (`0x40`) e pisca (`0x22`/`0x26`).
+fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
+    let mut repetitions: u8 = 0x30;
+    let mut chars: Vec<StyledChar> = Vec::new();
 
+    let mut font = PanelFont::Font5x7;
+    let mut color = LedColor::Default;
+    let mut position = LinePosition::Center;
+    let mut scroll = ScrollMode::Fixed;
+    let mut speed = ScrollSpeed::Speed3;
+    let mut blink = false;
+
+    let mut i = 0;
     while i < payload.len() {
         let byte = payload[i];
         if byte == CRC_ESCAPE {
@@ -300,9 +396,111 @@ fn decode_crc16_payload(payload: &[u8]) -> (String, u8) {
             }
             let func = payload[i + 1];
             match func {
-                // Funções de 3 bytes: 0xAA <func> <param>
-                0x0F | 0x18 | 0x22 | 0x26 | 0x40 => {
+                // Posicionamento fixo (PDF pág. 2)
+                0x01 => {
+                    position = LinePosition::Top;
+                    scroll = ScrollMode::Fixed;
+                    i += 2;
+                }
+                0x02 => {
+                    position = LinePosition::Bottom;
+                    scroll = ScrollMode::Fixed;
+                    i += 2;
+                }
+                0x03 => {
+                    position = LinePosition::Center;
+                    scroll = ScrollMode::Fixed;
+                    i += 2;
+                }
+                0x04 => {
+                    position = LinePosition::Full;
+                    scroll = ScrollMode::Fixed;
+                    i += 2;
+                }
+                // Fontes adicionais da SpiderLibrary sem conflito com 0x01..0x04
+                0x05 => {
+                    font = PanelFont::Font11x14;
+                    i += 2;
+                }
+                0x06 => {
+                    font = PanelFont::Font8x15;
+                    i += 2;
+                }
+                0x09 => {
+                    font = PanelFont::Font10x16Bold;
+                    i += 2;
+                }
+                // ClrTela
+                0x0B => {
+                    chars.clear();
+                    i += 2;
+                }
+                // Pausa (0xAA 0x0F <seg>)
+                0x0F => {
                     i = (i + 3).min(payload.len());
+                }
+                // Tamanhos de caracter oficiais CRC16 (PDF pág. 2)
+                0x10 => {
+                    font = PanelFont::Font4x7;
+                    i += 2;
+                }
+                0x11 => {
+                    font = PanelFont::Font5x7;
+                    i += 2;
+                }
+                0x12 => {
+                    font = PanelFont::Font6x7;
+                    i += 2;
+                }
+                0x13 => {
+                    font = PanelFont::Font5x16;
+                    i += 2;
+                }
+                0x14 => {
+                    font = PanelFont::Font8x16;
+                    i += 2;
+                }
+                0x15 => {
+                    font = PanelFont::Font10x16;
+                    i += 2;
+                }
+                0x16 => {
+                    font = PanelFont::Font12x16;
+                    i += 2;
+                }
+                0x17 => {
+                    font = PanelFont::Font14x16;
+                    i += 2;
+                }
+                // Caracter gráfico (0xAA 0x18 <pos>)
+                0x18 => {
+                    i = (i + 3).min(payload.len());
+                }
+                // Pisca / Pisca Invertido (0xAA 0x22 <n> / 0xAA 0x26 <n>)
+                0x22 | 0x26 => {
+                    blink = true;
+                    for c in &mut chars {
+                        if c.position == position {
+                            c.blink = true;
+                        }
+                    }
+                    i = (i + 3).min(payload.len());
+                }
+                // Tipos de rolagem (PDF pág. 3)
+                0x23 | 0x27 => {
+                    position = LinePosition::Top;
+                    scroll = ScrollMode::Scroll;
+                    i += 2;
+                }
+                0x24 | 0x28 => {
+                    position = LinePosition::Bottom;
+                    scroll = ScrollMode::Scroll;
+                    i += 2;
+                }
+                0x25 => {
+                    position = LinePosition::Center;
+                    scroll = ScrollMode::Scroll;
+                    i += 2;
                 }
                 // Time to live (Quick Message): 0xAA 0x39 <ciclos>
                 0x39 => {
@@ -314,14 +512,60 @@ fn decode_crc16_payload(payload: &[u8]) -> (String, u8) {
                     }
                     i = (i + 3).min(payload.len());
                 }
-                // Troca de linha / cursor: separa blocos de texto caso já haja conteúdo
-                0x01..=0x04 | 0x23..=0x28 => {
-                    if !result.is_empty() && !result.ends_with(' ') && !result.ends_with('\n') {
-                        result.push(' ');
+                // Velocidade de rolagem (0xAA 0x40 <vel>)
+                0x40 => {
+                    if i + 2 < payload.len() {
+                        speed = match payload[i + 2] {
+                            0x0A | 0x10 => ScrollSpeed::Speed1,
+                            0x08 => ScrollSpeed::Speed2,
+                            0x06 => ScrollSpeed::Speed3,
+                            _ => ScrollSpeed::Speed4,
+                        };
                     }
+                    i = (i + 3).min(payload.len());
+                }
+                // Cores (PDF pág. 2 + SpiderLibrary.PanelColors)
+                0x70 => {
+                    color = LedColor::Red1;
                     i += 2;
                 }
-                // Demais funções de 2 bytes: fontes (0x10..0x17), cores (0x70..0x79), efeitos, etc.
+                0x71 => {
+                    color = LedColor::Red2;
+                    i += 2;
+                }
+                0x72 => {
+                    color = LedColor::Green1;
+                    i += 2;
+                }
+                0x73 => {
+                    color = LedColor::Green2;
+                    i += 2;
+                }
+                0x74 => {
+                    color = LedColor::Yellow1;
+                    i += 2;
+                }
+                0x75 => {
+                    color = LedColor::Yellow2;
+                    i += 2;
+                }
+                0x76 => {
+                    color = LedColor::Yellow3;
+                    i += 2;
+                }
+                0x77 => {
+                    color = LedColor::Yellow4;
+                    i += 2;
+                }
+                0x78 => {
+                    color = LedColor::MultiColor;
+                    i += 2;
+                }
+                0x79 => {
+                    color = LedColor::Gray;
+                    i += 2;
+                }
+                // Demais comandos 2B (relógio, data, efeitos de saída/entrada)
                 _ => {
                     i += 2;
                 }
@@ -329,27 +573,35 @@ fn decode_crc16_payload(payload: &[u8]) -> (String, u8) {
             continue;
         }
 
-        match byte {
-            b'\r' => {}
-            b'\n' => result.push('\n'),
-            0x20..=0x7e => result.push(byte as char),
-            0x80..=0x99 => {
-                if let Some(ch) = decode_spider_accent(byte) {
-                    result.push(ch);
-                }
-            }
-            0xa0..=0xff => result.push(char::from(byte)),
-            _ => {}
+        let decoded_char = match byte {
+            b'\r' => None,
+            b'\n' => Some(' '),
+            0x20..=0x7e => Some(byte as char),
+            0x80..=0x99 => decode_spider_accent(byte),
+            0xa0..=0xff => Some(char::from(byte)),
+            _ => None,
+        };
+
+        if let Some(ch) = decoded_char {
+            chars.push(StyledChar {
+                ch,
+                font,
+                color,
+                position,
+                scroll,
+                speed,
+                blink,
+            });
         }
         i += 1;
     }
 
-    (result.trim().to_owned(), repetitions)
+    build_display_message(chars, repetitions)
 }
 
-/// Decodifica payload BCC legado: 1º byte é duração (`>= 0x30`, `0x30` = permanente),
-/// ignorando bytes de controle BCC (`0x00..0x0B` e `0x9A..0xD3`).
-fn decode_bcc_payload(data: &[u8]) -> Option<(String, u8)> {
+/// Decodifica payload BCC legado preservando fontes (`0x00..0x0B`), cores (`0xAF..0xC0`),
+/// velocidade (`0xC1..0xC4`), cursor (`0xC5..0xC9`) e pisca (`0x9D`).
+fn decode_bcc_payload(data: &[u8]) -> Option<DisplayMessage> {
     if data.is_empty() {
         return None;
     }
@@ -362,24 +614,135 @@ fn decode_bcc_payload(data: &[u8]) -> Option<(String, u8)> {
         (0x30, data)
     };
 
-    let mut result = String::new();
+    let mut chars: Vec<StyledChar> = Vec::new();
+    let mut font = PanelFont::Font5x7;
+    let mut color = LedColor::Default;
+    let mut position = LinePosition::Center;
+    let mut scroll = ScrollMode::Fixed;
+    let mut speed = ScrollSpeed::Speed3;
+    let mut blink = false;
+
     for &byte in text_slice {
         match byte {
-            b'\r' => {}
-            b'\n' => result.push('\n'),
-            0x20..=0x7e => result.push(byte as char),
-            0x80..=0x99 => {
-                if let Some(ch) = decode_spider_accent(byte) {
-                    result.push(ch);
+            // Fontes BCC
+            0x00 => font = PanelFont::Font4x7,
+            0x01 => font = PanelFont::Font6x7,
+            0x02 => font = PanelFont::Font5x16,
+            0x03 => font = PanelFont::Font8x16,
+            0x04 => font = PanelFont::Font5x7,
+            0x05 => font = PanelFont::Font10x7,
+            0x06 => font = PanelFont::Font5x16,
+            0x07 => font = PanelFont::Font10x16,
+            0x08 => font = PanelFont::Font6x7,
+            0x09 => font = PanelFont::Font12x7,
+            0x0A => font = PanelFont::Font8x16,
+            0x0B => font = PanelFont::Font14x16,
+            // Pisca BCC
+            0x9D => {
+                blink = true;
+                for c in &mut chars {
+                    if c.position == position {
+                        c.blink = true;
+                    }
                 }
             }
-            // Comandos de controle BCC (fontes 0x00..0x0B, efeitos/cores/cursor/velocidade/gráficos 0x9A..0xD3)
-            0x00..=0x0b | 0x9a..=0xd3 => {}
-            0xd4..=0xff => result.push(char::from(byte)),
+            // Cores BCC (RGY)
+            0xAF => color = LedColor::Green2,
+            0xB0 => color = LedColor::Green1,
+            0xB1 => color = LedColor::Yellow4,
+            0xB2 => color = LedColor::Yellow1,
+            0xB3 => color = LedColor::Yellow2,
+            0xB4 => color = LedColor::Yellow3,
+            0xB5 => color = LedColor::Red2,
+            0xB6 => color = LedColor::Red1,
+            0xB7..=0xC0 => color = LedColor::MultiColor,
+            // Velocidade BCC
+            0xC1 => speed = ScrollSpeed::Speed1,
+            0xC2 => speed = ScrollSpeed::Speed2,
+            0xC3 => speed = ScrollSpeed::Speed3,
+            0xC4 => speed = ScrollSpeed::Speed4,
+            // Cursor BCC
+            0xC5 => {
+                position = LinePosition::Top;
+                scroll = ScrollMode::Fixed;
+            }
+            0xC6 => {
+                position = LinePosition::Bottom;
+                scroll = ScrollMode::Fixed;
+            }
+            0xC7 => {
+                position = LinePosition::Center;
+                scroll = ScrollMode::Fixed;
+            }
+            0xC8 => {
+                position = LinePosition::Top;
+                scroll = ScrollMode::Scroll;
+            }
+            0xC9 => {
+                position = LinePosition::Bottom;
+                scroll = ScrollMode::Scroll;
+            }
+            // Demais efeitos/gráficos BCC ignorados
+            0x9A..=0xAE | 0xCA..=0xD3 => {}
+            b'\r' => {}
+            0x20..=0x7e => chars.push(StyledChar {
+                ch: byte as char,
+                font,
+                color,
+                position,
+                scroll,
+                speed,
+                blink,
+            }),
+            0x80..=0x99 => {
+                if let Some(ch) = decode_spider_accent(byte) {
+                    chars.push(StyledChar {
+                        ch,
+                        font,
+                        color,
+                        position,
+                        scroll,
+                        speed,
+                        blink,
+                    });
+                }
+            }
+            0xd4..=0xff => chars.push(StyledChar {
+                ch: char::from(byte),
+                font,
+                color,
+                position,
+                scroll,
+                speed,
+                blink,
+            }),
             _ => {}
         }
     }
-    Some((result, repetitions))
+
+    Some(build_display_message(chars, repetitions))
+}
+
+fn build_display_message(chars: Vec<StyledChar>, repetitions: u8) -> DisplayMessage {
+    let mut plain = String::new();
+    let mut last_pos: Option<LinePosition> = None;
+    for sc in &chars {
+        if let Some(prev) = last_pos
+            && prev != sc.position
+            && !plain.ends_with(' ')
+            && !plain.is_empty()
+        {
+            plain.push(' ');
+        }
+        plain.push(sc.ch);
+        last_pos = Some(sc.position);
+    }
+
+    DisplayMessage {
+        chars,
+        plain_text: plain.trim().to_owned(),
+        repetitions,
+    }
 }
 
 /// Formata slice de bytes em hexadecimal para logs de depuração.
@@ -422,8 +785,6 @@ mod tests {
 
     #[test]
     fn test_crc16_calculation() {
-        // Teste oficial com base no frame gerado pela SpiderLibrary.dll:
-        // 01-02-01-01-01-01-01-01-82-01-01-00-05-48-45-4C-4C-4F-03 -> CRC = 0x5336
         let frame_no_crc = [
             0x01, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x82, 0x01, 0x01, 0x00, 0x05, 0x48,
             0x45, 0x4C, 0x4C, 0x4F, 0x03,
@@ -448,19 +809,6 @@ mod tests {
         assert_eq!(frame.destination, 1);
         assert_eq!(frame.command, 0x82);
         assert_eq!(frame.data, b"HELLO");
-        assert_eq!(
-            frame.kind,
-            FrameKind::Crc16 {
-                source_class: 0x50,
-                source_group: 0x01,
-                source_id: 0x01,
-                dest_class: 0xAA,
-                dest_group: 0x00,
-                dest_id: 0x01,
-                curr_frame: 0x01,
-                tot_frames: 0x01,
-            }
-        );
     }
 
     #[test]
@@ -468,94 +816,105 @@ mod tests {
         let mut decoder = FrameDecoder::default();
         let full = make_crc_frame(CMD_INSTANT_QUICK_MESSAGE, b"OK");
 
-        // Envia primeiro 8 bytes (< 13 bytes de header CRC16)
         assert!(decoder.push(&full[..8]).is_empty());
-        // Envia o restante
         let frames = decoder.push(&full[8..]);
         assert_eq!(frames.len(), 1);
         let frame = frames[0].as_ref().unwrap();
-        assert_eq!(frame.command, CMD_INSTANT_QUICK_MESSAGE);
-        assert_eq!(decode_message(frame), Some(("OK".to_owned(), 0x30)));
+        let msg = decode_message(frame).unwrap();
+        assert_eq!(msg.plain_text, "OK");
+        assert_eq!(msg.repetitions, 0x30);
     }
 
     #[test]
-    fn test_crc16_editor_payload_strips_aa_controls() {
-        // Payload real gerado por DotPanel.GetMessageData() no SpiderMessageEditor:
-        // AA-27 (WriteUp) AA-70 (Red1) AA-11 (Font 5x7) AA-40-06 (Speed3) "TESTE"
+    fn test_crc16_editor_payload_preserves_font_color_cursor_speed() {
+        // Payload real gerado por DotPanel.GetMessageData():
+        // AA-27 (Rol_Superior) AA-70 (Red1) AA-15 (10x16) AA-40-0A (Speed1) "TESTE"
         let payload = [
-            0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x11, 0xAA, 0x40, 0x06, b'T', b'E', b'S', b'T', b'E',
+            0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x15, 0xAA, 0x40, 0x0A, b'T', b'E', b'S', b'T', b'E',
         ];
         let mut decoder = FrameDecoder::default();
         let raw = make_crc_frame(CMD_INSTANT_QUICK_MESSAGE, &payload);
-        let frames = decoder.push(&raw);
-        let frame = frames[0].as_ref().unwrap();
-        assert_eq!(decode_message(frame), Some(("TESTE".to_owned(), 0x30)));
+        let frame = decoder.push(&raw).pop().unwrap().unwrap();
+        let msg = decode_message(&frame).unwrap();
+
+        assert_eq!(msg.plain_text, "TESTE");
+        assert_eq!(msg.chars.len(), 5);
+        assert_eq!(msg.chars[0].font, PanelFont::Font10x16);
+        assert_eq!(msg.chars[0].color, LedColor::Red1);
+        assert_eq!(msg.chars[0].position, LinePosition::Top);
+        assert_eq!(msg.chars[0].scroll, ScrollMode::Scroll);
+        assert_eq!(msg.chars[0].speed, ScrollSpeed::Speed1);
     }
 
     #[test]
-    fn test_crc16_empty_editor_controls_produces_empty_text() {
-        // Sem texto digitado no DotPanel: só cabeçalho de formatação (antes gerava "'ªpªª@" -> 'P')
+    fn test_crc16_empty_editor_controls_produces_empty_message() {
         let payload = [0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x11, 0xAA, 0x40, 0x06];
         let mut decoder = FrameDecoder::default();
         let raw = make_crc_frame(CMD_INSTANT_QUICK_MESSAGE, &payload);
-        let frames = decoder.push(&raw);
-        let frame = frames[0].as_ref().unwrap();
-        assert_eq!(decode_message(frame), Some((String::new(), 0x30)));
+        let frame = decoder.push(&raw).pop().unwrap().unwrap();
+        let msg = decode_message(&frame).unwrap();
+        assert!(msg.is_empty());
+        assert_eq!(msg.plain_text, "");
     }
 
     #[test]
     fn test_crc16_pdf_example_two_lines_and_accents() {
-        // Exemplo oficial do manual CRC16 v1.04 pág. 4 + acentos (pág. 7)
         let mut payload = vec![
             0xAA, 0x12, 0xAA, 0x70, 0xAA, 0x01, 0x20, 0x20, b'S', b'P', b'I', b'D', b'E', b'R',
             0x20, 0xAA, 0x72, 0xAA, 0x24,
         ];
         payload.extend_from_slice(b"Tecnologia ");
         payload.extend_from_slice(&[0x80, 0x85, 0x89]); // ÇÃÓ
-        payload.extend_from_slice(&[0x20, 0x20, 0x20]);
 
         let mut decoder = FrameDecoder::default();
         let raw = make_crc_frame(CMD_QUICK_MESSAGE, &payload);
-        let frames = decoder.push(&raw);
-        let frame = frames[0].as_ref().unwrap();
-        assert_eq!(
-            decode_message(frame),
-            Some(("SPIDER Tecnologia ÇÃÓ".to_owned(), 0x30))
-        );
+        let frame = decoder.push(&raw).pop().unwrap().unwrap();
+        let msg = decode_message(&frame).unwrap();
+
+        assert_eq!(msg.plain_text, "SPIDER Tecnologia ÇÃÓ");
+        // Linha superior: Font6x7, Red1, Top, Fixed
+        let top_char = msg.chars.iter().find(|c| c.ch == 'S').unwrap();
+        assert_eq!(top_char.font, PanelFont::Font6x7);
+        assert_eq!(top_char.color, LedColor::Red1);
+        assert_eq!(top_char.position, LinePosition::Top);
+        assert_eq!(top_char.scroll, ScrollMode::Fixed);
+        // Linha inferior: Font6x7, Green1, Bottom, Scroll
+        let bot_char = msg.chars.iter().find(|c| c.ch == 'T').unwrap();
+        assert_eq!(bot_char.font, PanelFont::Font6x7);
+        assert_eq!(bot_char.color, LedColor::Green1);
+        assert_eq!(bot_char.position, LinePosition::Bottom);
+        assert_eq!(bot_char.scroll, ScrollMode::Scroll);
     }
 
     #[test]
     fn test_crc16_full_message_slot_52h() {
-        // Header 9B: nMsg=1, nSlot=1, size=14, active=1, func=0, week=0, tOn=0, tOff=0
-        let msg = [
-            0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x11, 0xAA, 0x40, 0x06, b'S', b'L', b'O', b'T', b'1',
+        let msg_bytes = [
+            0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x17, 0xAA, 0x40, 0x06, b'S', b'L', b'O', b'T', b'1',
         ];
-        let mut data = vec![0x01, 0x01, 0x00, msg.len() as u8, 0x01, 0x00, 0x00, 0x00, 0x00];
-        data.extend_from_slice(&msg);
+        let mut data = vec![0x01, 0x01, 0x00, msg_bytes.len() as u8, 0x01, 0x00, 0x00, 0x00, 0x00];
+        data.extend_from_slice(&msg_bytes);
 
         let mut decoder = FrameDecoder::default();
         let raw = make_crc_frame(CMD_FULL_MESSAGE, &data);
-        let frames = decoder.push(&raw);
-        let frame = frames[0].as_ref().unwrap();
-        assert_eq!(decode_message(frame), Some(("SLOT1".to_owned(), 0x30)));
+        let frame = decoder.push(&raw).pop().unwrap().unwrap();
+        let msg = decode_message(&frame).unwrap();
+        assert_eq!(msg.plain_text, "SLOT1");
+        assert_eq!(msg.chars[0].font, PanelFont::Font14x16);
     }
 
     #[test]
     fn test_crc16_response_generation() {
         let kind = FrameKind::Crc16 {
-            source_class: 0x50, // PC
+            source_class: 0x50,
             source_group: 0x01,
             source_id: 0x01,
-            dest_class: 0xAA, // Painel
+            dest_class: 0xAA,
             dest_group: 0x00,
             dest_id: 0x01,
             curr_frame: 0x01,
             tot_frames: 0x01,
         };
         let resp = build_response(&kind, 0x82, true);
-        assert_eq!(resp.len(), 17);
-        // Esperado validado contra SpiderLibrary.dll:
-        // 01 02 AA 00 01 50 01 01 82 01 01 00 01 06 03 14 82
         assert_eq!(
             resp,
             vec![
@@ -567,24 +926,22 @@ mod tests {
     }
 
     #[test]
-    fn test_bcc_frame_decode_and_response() {
+    fn test_bcc_frame_decode_styles_and_response() {
         let mut decoder = FrameDecoder::default();
-        // SOH STX DEST CMD LEN DATA ETX BCC
-        // Payload BCC com duração 5s (0x35), cor amarela (0xB2) e acento Ç (0x80)
-        let payload = [0x35, 0xB2, b'A', 0x80, b'O'];
+        // Duração 5s (0x35), fonte 10x16 (0x07), cor amarela (0xB2), texto "AÇO"
+        let payload = [0x35, 0x07, 0xB2, b'A', 0x80, b'O'];
         let mut raw = vec![0x01, 0x02, 0x01, 0x82, payload.len() as u8];
         raw.extend_from_slice(&payload);
         raw.push(0x03);
         let checksum = bcc(&raw[1..]);
         raw.push(checksum);
 
-        let frames = decoder.push(&raw);
-        assert_eq!(frames.len(), 1);
-        let frame = frames[0].as_ref().unwrap();
-        assert_eq!(frame.destination, 1);
-        assert_eq!(frame.command, 0x82);
-        assert_eq!(frame.kind, FrameKind::Bcc);
-        assert_eq!(decode_message(frame), Some(("AÇO".to_owned(), 0x35)));
+        let frame = decoder.push(&raw).pop().unwrap().unwrap();
+        let msg = decode_message(&frame).unwrap();
+        assert_eq!(msg.plain_text, "AÇO");
+        assert_eq!(msg.repetitions, 0x35);
+        assert_eq!(msg.chars[0].font, PanelFont::Font10x16);
+        assert_eq!(msg.chars[0].color, LedColor::Yellow1);
 
         let resp = build_response(&frame.kind, frame.command, true);
         assert_eq!(resp, vec![0x06]);

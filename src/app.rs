@@ -1,3 +1,5 @@
+use crate::font;
+use crate::protocol::{DisplayMessage, LedColor, LinePosition, ScrollMode, StyledChar};
 use crate::transport::{
     self, DataBitsSetting, EmulatorConfig, ParitySetting, StopBitsSetting, TransportKind,
     WorkerEvent, WorkerHandle,
@@ -19,8 +21,7 @@ pub struct EmulatorApp {
     worker: Option<WorkerHandle>,
     status: String,
     logs: VecDeque<String>,
-    message: String,
-    repetitions: u8,
+    message: DisplayMessage,
     expires_at: Option<Instant>,
     scroll_started: Instant,
     serial_ports: Vec<String>,
@@ -41,8 +42,11 @@ impl Default for EmulatorApp {
             worker: None,
             status: "Desconectado".to_owned(),
             logs: VecDeque::new(),
-            message: String::new(),
-            repetitions: 0x30,
+            message: DisplayMessage {
+                chars: Vec::new(),
+                plain_text: String::new(),
+                repetitions: 0x30,
+            },
             expires_at: None,
             scroll_started: Instant::now(),
             serial_ports: Vec::new(),
@@ -60,11 +64,11 @@ impl EmulatorApp {
                     self.push_log(status);
                 }
                 WorkerEvent::Log(log) => self.push_log(log),
-                WorkerEvent::ShowMessage { text, repetitions } => {
-                    self.message = text;
-                    self.repetitions = repetitions;
+                WorkerEvent::ShowMessage(msg) => {
+                    let repetitions = msg.repetitions;
+                    self.message = msg;
                     self.scroll_started = Instant::now();
-                    self.expires_at = if repetitions == 0x30 {
+                    self.expires_at = if repetitions <= 0x30 {
                         None
                     } else {
                         Some(Instant::now() + Duration::from_secs((repetitions - 0x30) as u64))
@@ -169,11 +173,11 @@ impl EmulatorApp {
             egui::ComboBox::from_id_salt("panel_color")
                 .selected_text(self.config.panel_color.as_str())
                 .show_ui(ui, |ui| {
-                    for color in ["Âmbar", "Vermelho", "Verde", "RGB"] {
+                    for color in ["Tricolor (RGY)", "Âmbar", "Vermelho", "Verde", "RGB"] {
                         ui.selectable_value(&mut self.config.panel_color, color.to_owned(), color);
                     }
                 });
-            ui.label("Representação visual aproximada");
+            ui.label("Tricolor/RGB respeita cor enviada no protocolo");
         });
 
         ui.horizontal(|ui| {
@@ -261,18 +265,22 @@ impl eframe::App for EmulatorApp {
         self.poll_events();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Emulador de Letreiro Spider");
-            ui.label("Dispositivo virtual: recebe quadros do software controlador externo.");
+            ui.label("Dispositivo virtual 16×64: recebe quadros BCC e CRC16 com fontes, cores e rolagem.");
             ui.add_space(8.0);
             draw_sign(ui, &self.message, &self.config.panel_color, self.scroll_started);
-            let repetitions = if self.repetitions == 0x30 {
+            let repetitions = if self.message.repetitions <= 0x30 {
                 "permanente".to_owned()
             } else {
-                format!("~{} s", self.repetitions - 0x30)
+                format!("~{} s", self.message.repetitions - 0x30)
             };
             ui.label(if self.message.is_empty() {
-                "Sem mensagem rápida ativa".to_owned()
+                "Sem mensagem ativa".to_owned()
             } else {
-                format!("Exibindo mensagem rápida ({repetitions}): {}", self.message)
+                format!(
+                    "Exibindo ({repetitions}, fonte {}): {}",
+                    self.message.primary_font_label(),
+                    self.message.plain_text
+                )
             });
             ui.separator();
             self.draw_settings(ui);
@@ -295,102 +303,171 @@ impl eframe::App for EmulatorApp {
     }
 }
 
-fn draw_sign(ui: &mut egui::Ui, message: &str, color_name: &str, started: Instant) {
+fn draw_sign(ui: &mut egui::Ui, message: &DisplayMessage, panel_color: &str, started: Instant) {
     let available = ui.available_width().max(420.0);
     let desired = Vec2::new(available, 205.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 8.0, Color32::from_rgb(15, 17, 20));
-    painter.rect_stroke(rect, 8.0_f32, Stroke::new(2.0_f32, Color32::from_rgb(55, 60, 65)), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        8.0_f32,
+        Stroke::new(2.0_f32, Color32::from_rgb(55, 60, 65)),
+        egui::StrokeKind::Inside,
+    );
 
-    let led = match color_name {
-        "Vermelho" => Color32::from_rgb(255, 45, 35),
-        "Verde" => Color32::from_rgb(50, 255, 80),
-        "RGB" => Color32::from_rgb(255, 85, 45),
-        _ => Color32::from_rgb(255, 174, 35),
-    };
     let pitch_x = (rect.width() - 30.0) / MATRIX_COLUMNS as f32;
     let pitch_y = (rect.height() - 30.0) / MATRIX_ROWS as f32;
     let pitch = pitch_x.min(pitch_y).max(2.0);
-    let dot_radius = (pitch * 0.28).max(1.0);
+    let dot_radius = (pitch * 0.30).max(1.0);
     let origin = egui::pos2(
         rect.center().x - pitch * MATRIX_COLUMNS as f32 / 2.0,
         rect.center().y - pitch * MATRIX_ROWS as f32 / 2.0,
     );
 
-    for row in 0..MATRIX_ROWS {
-        for column in 0..MATRIX_COLUMNS {
-            let point = egui::pos2(origin.x + (column as f32 + 0.5) * pitch, origin.y + (row as f32 + 0.5) * pitch);
-            painter.circle_filled(point, dot_radius, Color32::from_rgb(42, 35, 27));
+    // Framebuffer da matriz LED 16x64 (None = LED apagado, Some(cor) = LED aceso)
+    let mut framebuffer = [[Option::<Color32>::None; MATRIX_COLUMNS]; MATRIX_ROWS];
+
+    if !message.is_empty() {
+        let elapsed = started.elapsed().as_secs_f32();
+        let blink_visible = ((elapsed * 1000.0) as u64 / 350).is_multiple_of(2);
+
+        let top_lane: Vec<&StyledChar> = message
+            .chars
+            .iter()
+            .filter(|c| c.position == LinePosition::Top)
+            .collect();
+        let bottom_lane: Vec<&StyledChar> = message
+            .chars
+            .iter()
+            .filter(|c| c.position == LinePosition::Bottom)
+            .collect();
+        let center_lane: Vec<&StyledChar> = message
+            .chars
+            .iter()
+            .filter(|c| matches!(c.position, LinePosition::Center | LinePosition::Full))
+            .collect();
+
+        for lane in [&top_lane, &bottom_lane, &center_lane] {
+            if !lane.is_empty() {
+                rasterize_lane(lane, panel_color, elapsed, blink_visible, &mut framebuffer);
+            }
         }
     }
 
-    if message.is_empty() {
-        return;
-    }
-    let chars: Vec<char> = message.to_uppercase().chars().collect();
-    let text_columns = chars.len() as f32 * 6.0;
-    let elapsed = started.elapsed().as_secs_f32();
-    let start_column = if text_columns <= MATRIX_COLUMNS as f32 {
-        (MATRIX_COLUMNS as f32 - text_columns) / 2.0
-    } else {
-        MATRIX_COLUMNS as f32 - (elapsed * 10.0) % (text_columns + MATRIX_COLUMNS as f32)
-    };
-    for (index, ch) in chars.iter().enumerate() {
-        let x = start_column + index as f32 * 6.0;
-        if x < -5.0 || x >= MATRIX_COLUMNS as f32 {
-            continue;
-        }
-        let glyph = glyph_for(*ch);
-        for (row, bits) in glyph.iter().enumerate() {
-            for column in 0..5 {
-                if bits & (1 << (4 - column)) != 0 {
-                    let matrix_x = x + column as f32;
-                    if (0.0..MATRIX_COLUMNS as f32).contains(&matrix_x) {
-                        let point = egui::pos2(origin.x + (matrix_x + 0.5) * pitch, origin.y + (row as f32 + 4.5) * pitch);
-                        painter.circle_filled(point, dot_radius * 1.08, led);
-                    }
+    let led_off = Color32::from_rgb(36, 32, 28);
+    for (row, line) in framebuffer.iter().enumerate() {
+        let py = origin.y + (row as f32 + 0.5) * pitch;
+        for (column, pixel) in line.iter().enumerate() {
+            let px = origin.x + (column as f32 + 0.5) * pitch;
+            let point = egui::pos2(px, py);
+            match pixel {
+                Some(color) => {
+                    painter.circle_filled(point, dot_radius * 1.12, *color);
+                }
+                None => {
+                    painter.circle_filled(point, dot_radius, led_off);
                 }
             }
         }
     }
 }
 
-fn glyph_for(ch: char) -> [u8; 7] {
-    let normalized = match ch {
-        'Á' | 'À' | 'Â' | 'Ã' => 'A',
-        'É' | 'Ê' => 'E',
-        'Í' => 'I',
-        'Ó' | 'Ô' | 'Õ' => 'O',
-        'Ú' => 'U',
-        'Ç' => 'C',
-        'Ñ' => 'N',
-        other => other,
+fn rasterize_lane(
+    lane: &[&StyledChar],
+    panel_color: &str,
+    elapsed: f32,
+    blink_visible: bool,
+    framebuffer: &mut [[Option<Color32>; MATRIX_COLUMNS]; MATRIX_ROWS],
+) {
+    let total_cols: usize = lane
+        .iter()
+        .enumerate()
+        .map(|(idx, sc)| {
+            if idx + 1 == lane.len() {
+                sc.font.dimensions().0
+            } else {
+                sc.font.advance()
+            }
+        })
+        .sum();
+
+    let wants_scroll =
+        lane.iter().any(|c| c.scroll == ScrollMode::Scroll) || total_cols > MATRIX_COLUMNS;
+    let speed = lane[0].speed.cols_per_sec();
+
+    let start_col: f32 = if wants_scroll {
+        let cycle = (total_cols + MATRIX_COLUMNS) as f32;
+        MATRIX_COLUMNS as f32 - (elapsed * speed) % cycle
+    } else if lane.first().is_some_and(|c| c.ch == ' ') {
+        // Texto fixo com espaços iniciais (ex: alinhamento manual do Editor) mantém alinhamento à esquerda
+        0.0
+    } else {
+        ((MATRIX_COLUMNS - total_cols) as f32) / 2.0
     };
-    match normalized {
-        'A' => [14, 17, 17, 31, 17, 17, 17], 'B' => [30, 17, 17, 30, 17, 17, 30],
-        'C' => [14, 17, 16, 16, 16, 17, 14], 'D' => [30, 17, 17, 17, 17, 17, 30],
-        'E' => [31, 16, 16, 30, 16, 16, 31], 'F' => [31, 16, 16, 30, 16, 16, 16],
-        'G' => [14, 17, 16, 23, 17, 17, 15], 'H' => [17, 17, 17, 31, 17, 17, 17],
-        'I' => [14, 4, 4, 4, 4, 4, 14], 'J' => [7, 2, 2, 2, 18, 18, 12],
-        'K' => [17, 18, 20, 24, 20, 18, 17], 'L' => [16, 16, 16, 16, 16, 16, 31],
-        'M' => [17, 27, 21, 21, 17, 17, 17], 'N' => [17, 25, 21, 19, 17, 17, 17],
-        'O' => [14, 17, 17, 17, 17, 17, 14], 'P' => [30, 17, 17, 30, 16, 16, 16],
-        'Q' => [14, 17, 17, 17, 21, 18, 13], 'R' => [30, 17, 17, 30, 20, 18, 17],
-        'S' => [15, 16, 16, 14, 1, 1, 30], 'T' => [31, 4, 4, 4, 4, 4, 4],
-        'U' => [17, 17, 17, 17, 17, 17, 14], 'V' => [17, 17, 17, 17, 17, 10, 4],
-        'W' => [17, 17, 17, 21, 21, 21, 10], 'X' => [17, 17, 10, 4, 10, 17, 17],
-        'Y' => [17, 17, 10, 4, 4, 4, 4], 'Z' => [31, 1, 2, 4, 8, 16, 31],
-        '0' => [14, 17, 19, 21, 25, 17, 14], '1' => [4, 12, 4, 4, 4, 4, 14],
-        '2' => [14, 17, 1, 2, 4, 8, 31], '3' => [30, 1, 1, 14, 1, 1, 30],
-        '4' => [2, 6, 10, 18, 31, 2, 2], '5' => [31, 16, 16, 30, 1, 1, 30],
-        '6' => [14, 16, 16, 30, 17, 17, 14], '7' => [31, 1, 2, 4, 8, 8, 8],
-        '8' => [14, 17, 17, 14, 17, 17, 14], '9' => [14, 17, 17, 15, 1, 1, 14],
-        '-' => [0, 0, 0, 31, 0, 0, 0], '_' => [0, 0, 0, 0, 0, 0, 31],
-        '.' => [0, 0, 0, 0, 0, 12, 12], ',' => [0, 0, 0, 0, 4, 4, 8],
-        ':' => [0, 12, 12, 0, 12, 12, 0], '!' => [4, 4, 4, 4, 4, 0, 4],
-        '?' => [14, 17, 1, 2, 4, 0, 4], '/' => [1, 2, 2, 4, 8, 8, 16],
-        '+' => [0, 4, 4, 31, 4, 4, 0], '=' => [0, 31, 0, 31, 0, 0, 0],
-        _ => [0; 7],
+
+    let mut cursor_x = start_col.floor() as isize;
+    for sc in lane {
+        let (w, h) = sc.font.dimensions();
+        let advance = sc.font.advance() as isize;
+
+        if !(sc.blink && !blink_visible) && cursor_x + w as isize > 0 && cursor_x < MATRIX_COLUMNS as isize {
+            let y_offset = if sc.font.is_full_height() {
+                (MATRIX_ROWS.saturating_sub(h)) / 2
+            } else {
+                match sc.position {
+                    LinePosition::Top => 0,
+                    LinePosition::Bottom => MATRIX_ROWS.saturating_sub(h),
+                    LinePosition::Center | LinePosition::Full => (MATRIX_ROWS.saturating_sub(h)) / 2,
+                }
+            };
+
+            for gy in 0..h {
+                let row = y_offset + gy;
+                if row >= MATRIX_ROWS {
+                    continue;
+                }
+                for gx in 0..w {
+                    let col = cursor_x + gx as isize;
+                    if !(0..MATRIX_COLUMNS as isize).contains(&col) {
+                        continue;
+                    }
+                    if font::glyph_pixel(sc.ch, sc.font, gx, gy) {
+                        let led_color = resolve_led_color(panel_color, sc.color, row);
+                        framebuffer[row][col as usize] = Some(led_color);
+                    }
+                }
+            }
+        }
+
+        cursor_x += advance;
+    }
+}
+
+fn resolve_led_color(panel_color: &str, msg_color: LedColor, row: usize) -> Color32 {
+    let tricolor = matches!(panel_color, "Tricolor (RGY)" | "RGB");
+    if !tricolor {
+        return match panel_color {
+            "Vermelho" => Color32::from_rgb(255, 40, 30),
+            "Verde" => Color32::from_rgb(45, 255, 75),
+            _ => Color32::from_rgb(255, 174, 35),
+        };
+    }
+
+    match msg_color {
+        LedColor::Red1 => Color32::from_rgb(255, 38, 30),
+        LedColor::Red2 => Color32::from_rgb(175, 25, 20),
+        LedColor::Green1 => Color32::from_rgb(40, 255, 70),
+        LedColor::Green2 => Color32::from_rgb(24, 165, 45),
+        LedColor::Yellow1 => Color32::from_rgb(255, 235, 35),
+        LedColor::Yellow2 | LedColor::Default => Color32::from_rgb(255, 174, 30),
+        LedColor::Yellow3 => Color32::from_rgb(255, 110, 22),
+        LedColor::Yellow4 => Color32::from_rgb(175, 255, 40),
+        LedColor::Gray => Color32::from_rgb(155, 155, 155),
+        LedColor::MultiColor => match row % 6 {
+            0 | 1 => Color32::from_rgb(255, 40, 30),
+            2 | 3 => Color32::from_rgb(255, 220, 30),
+            _ => Color32::from_rgb(40, 255, 70),
+        },
     }
 }

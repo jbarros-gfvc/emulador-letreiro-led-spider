@@ -1,4 +1,5 @@
 mod app;
+mod font;
 mod protocol;
 mod transport;
 
