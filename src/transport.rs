@@ -1,9 +1,11 @@
 //! Adaptadores de transporte para a mesma máquina de protocolo.
 
+use crate::clock::{self, PanelDateTime};
+use crate::font::CustomGraphic;
 use crate::protocol::{
     self, CMD_CLEAR_SLOTS, CMD_FULL_MESSAGE, CMD_INSTANT_QUICK_MESSAGE,
     CMD_INSTANT_QUICK_MESSAGE_RESTART, CMD_OUT_QUICK_MESSAGE, CMD_QUICK_MESSAGE, CMD_SET_CLOCK,
-    DisplayMessage, Frame, FrameDecoder, FrameKind,
+    CMD_UPLOAD_GRAPHIC, DisplayMessage, Frame, FrameDecoder, FrameKind,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -39,6 +41,7 @@ pub struct EmulatorConfig {
     pub tcp_bind_ip: String,
     pub tcp_port: u16,
     pub panel_color: String,
+    pub simulated_temp_c: i32,
 }
 
 impl Default for EmulatorConfig {
@@ -53,7 +56,8 @@ impl Default for EmulatorConfig {
             stop_bits: StopBitsSetting::One,
             tcp_bind_ip: "0.0.0.0".to_owned(),
             tcp_port: 5000,
-            panel_color: "Âmbar".to_owned(),
+            panel_color: "Tricolor (RGY)".to_owned(),
+            simulated_temp_c: 25,
         }
     }
 }
@@ -64,6 +68,8 @@ pub enum WorkerEvent {
     Log(String),
     ShowMessage(DisplayMessage),
     ClearQuickMessage,
+    SetClock(PanelDateTime),
+    UploadGraphic { slot: u8, graphic: CustomGraphic },
     Finished,
 }
 
@@ -249,7 +255,26 @@ fn process_frame(frame: &Frame, panel_address: u8, events: &Sender<WorkerEvent>)
             };
             (true, msg.to_owned())
         }
-        CMD_SET_CLOCK => (true, "SetClock aceito (CMD 88h).".to_owned()),
+        CMD_SET_CLOCK => match clock::parse_set_clock_crc16(&frame.data) {
+            Some(dt) => {
+                let _ = events.send(WorkerEvent::SetClock(dt));
+                (
+                    true,
+                    format!(
+                        "SetClock (88h) aceito -> {:02}/{:02}/{:04} {:02}:{:02}:{:02}",
+                        dt.day, dt.month, dt.year, dt.hour, dt.minute, dt.second
+                    ),
+                )
+            }
+            None => (true, "SetClock (88h) aceito (formato alternativo).".to_owned()),
+        },
+        CMD_UPLOAD_GRAPHIC => match protocol::parse_upload_graphic(&frame.data) {
+            Some((slot, graphic)) => {
+                let _ = events.send(WorkerEvent::UploadGraphic { slot, graphic });
+                (true, format!("Gráfico 16x16 (67h) gravado no slot 0x{slot:02X}."))
+            }
+            None => (false, "Gráfico (67h) inválido (esperado slot 31h..3Ah + 64 bytes).".to_owned()),
+        },
         other => (false, format!("Comando {other:02X}h não implementado; NAK enviado.")),
     }
 }

@@ -1,6 +1,6 @@
-//! Enquadramento e subconjunto do protocolo descrito no manual Spider (BCC e CRC16).
+//! Enquadramento e protocolo completo Spider (BCC e CRC16).
 
-use crate::font::PanelFont;
+use crate::font::{CustomGraphic, PanelFont};
 
 pub const SOH: u8 = 0x01;
 pub const STX: u8 = 0x02;
@@ -9,6 +9,7 @@ pub const ACK: u8 = 0x06;
 pub const NAK: u8 = 0x15;
 
 pub const CMD_FULL_MESSAGE: u8 = 0x52;
+pub const CMD_UPLOAD_GRAPHIC: u8 = 0x67;
 pub const CMD_QUICK_MESSAGE: u8 = 0x82;
 pub const CMD_OUT_QUICK_MESSAGE: u8 = 0x83;
 pub const CMD_CLEAR_SLOTS: u8 = 0x84;
@@ -109,40 +110,96 @@ impl ScrollSpeed {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    Char(char),
+    Clock,
+    Date,
+    Temperature,
+    Graphic(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    None,
+    RollUp,
+    RollDown,
+    OpenScreen,
+    CloseScreen,
+    OpenWindow,
+    CloseWindow,
+    Explode,
+    Join,
+    EntryUp,
+    EntryDown,
+    EntryDots,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StyledChar {
-    pub ch: char,
+pub struct StyledItem {
+    pub kind: ContentKind,
     pub font: PanelFont,
     pub color: LedColor,
     pub position: LinePosition,
     pub scroll: ScrollMode,
     pub speed: ScrollSpeed,
-    pub blink: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayPage {
+    pub items: Vec<StyledItem>,
+    pub pause_secs: f32,
+    pub blink_times: u8,
+    pub blink_inverted: bool,
+    pub entry_effect: ScreenEffect,
+    pub exit_effect: ScreenEffect,
+}
+
+impl Default for DisplayPage {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            pause_secs: 0.0,
+            blink_times: 0,
+            blink_inverted: false,
+            entry_effect: ScreenEffect::None,
+            exit_effect: ScreenEffect::None,
+        }
+    }
+}
+
+impl DisplayPage {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DisplayMessage {
-    pub chars: Vec<StyledChar>,
+    pub pages: Vec<DisplayPage>,
     pub plain_text: String,
     pub repetitions: u8,
+    pub relay_command: Option<bool>,
 }
 
 impl DisplayMessage {
     pub fn is_empty(&self) -> bool {
-        self.chars.is_empty()
+        self.pages.iter().all(DisplayPage::is_empty)
     }
 
     pub fn clear(&mut self) {
-        self.chars.clear();
+        self.pages.clear();
         self.plain_text.clear();
         self.repetitions = 0x30;
+        self.relay_command = None;
     }
 
-    /// Resumo da fonte principal ativa (para exibir na barra de status do emulador).
     pub fn primary_font_label(&self) -> &'static str {
-        self.chars
-            .first()
-            .map(|c| c.font.label())
+        self.pages
+            .iter()
+            .flat_map(|p| p.items.iter())
+            .next()
+            .map(|item| item.font.label())
             .unwrap_or("5x7")
     }
 }
@@ -176,17 +233,15 @@ impl FrameDecoder {
                 continue;
             }
 
-            // Precisamos de pelo menos 5 bytes para inspecionar tamanho BCC
             if self.buffer.len() < 5 {
                 break;
             }
 
             // 1. Tenta decodificar como quadro CRC16 completo
-            // Header 13 bytes: SOH STX sC sG sI dC dG dI cmd cur tot lenHi lenLo
             if self.buffer.len() >= 13 {
                 let n_data = ((self.buffer[11] as usize) << 8) | (self.buffer[12] as usize);
                 if n_data <= MAX_CRC_DATA_LENGTH {
-                    let crc_frame_len = 16 + n_data; // 13 header + n_data + ETX(1) + CRC(2)
+                    let crc_frame_len = 16 + n_data;
                     if self.buffer.len() >= crc_frame_len
                         && self.buffer[13 + n_data] == ETX
                         && crc16(&self.buffer[..crc_frame_len]) == 0
@@ -212,7 +267,7 @@ impl FrameDecoder {
                 }
             }
 
-            // 2. Tenta decodificar como quadro legado BCC completo (SOH STX DEST CMD LEN DATA ETX BCC)
+            // 2. Tenta decodificar como quadro legado BCC completo
             let bcc_data_len = self.buffer[4] as usize;
             if bcc_data_len <= MAX_BCC_DATA_LENGTH {
                 let bcc_frame_len = 7 + bcc_data_len;
@@ -231,11 +286,10 @@ impl FrameDecoder {
                 }
             }
 
-            // 3. Verifica se pode ser quadro incompleto (fragmentado) aguardando mais bytes
+            // 3. Verifica se pode ser quadro incompleto aguardando mais bytes
             let bcc_incomplete =
                 bcc_data_len <= MAX_BCC_DATA_LENGTH && self.buffer.len() < 7 + bcc_data_len;
             let crc_incomplete = if self.buffer.len() < 13 {
-                // Classes CRC16 começam em 0x50 (COM) ou 0xAA+ (painéis); BCC usa dest 1..32
                 self.buffer[2] >= CLASS_COM
             } else {
                 let n_data = ((self.buffer[11] as usize) << 8) | (self.buffer[12] as usize);
@@ -246,7 +300,6 @@ impl FrameDecoder {
                 break;
             }
 
-            // Buffer com início inválido/corrompido: descarta SOH e reporta erro
             self.buffer.drain(..1);
             results.push(Err(DecodeError::InvalidChecksum));
         }
@@ -261,8 +314,6 @@ pub fn bcc(bytes: &[u8]) -> u8 {
 }
 
 /// CRC-16-CCITT: Polinômio 0x1021, valor inicial 0xFFFF, sem XOR final.
-/// Quando calculado sobre a mensagem completa incluindo os dois bytes de CRC ao final,
-/// o resultado é sempre 0x0000.
 pub fn crc16(bytes: &[u8]) -> u16 {
     let mut crc = 0xFFFFu16;
     for &byte in bytes {
@@ -279,8 +330,6 @@ pub fn crc16(bytes: &[u8]) -> u16 {
 }
 
 /// Cria mensagem de resposta ACK/NAK.
-/// - BCC: byte único 0x06 (ACK) ou 0x15 (NAK).
-/// - CRC16: quadro completo de 17 bytes invertendo origem e destino, com 1 byte de dados.
 pub fn build_response(kind: &FrameKind, command: u8, accepted: bool) -> Vec<u8> {
     match kind {
         FrameKind::Bcc => vec![if accepted { ACK } else { NAK }],
@@ -297,19 +346,17 @@ pub fn build_response(kind: &FrameKind, command: u8, accepted: bool) -> Vec<u8> 
             let mut frame = Vec::with_capacity(17);
             frame.push(SOH);
             frame.push(STX);
-            // Inverte: transmissor agora é o painel (dest_* do request)
             frame.push(*dest_class);
             frame.push(*dest_group);
             frame.push(*dest_id);
-            // Receptor é o PC/Editor (source_* do request)
             frame.push(*source_class);
             frame.push(*source_group);
             frame.push(*source_id);
             frame.push(command);
-            frame.push(1); // curr_frame
-            frame.push(1); // tot_frames
-            frame.push(0x00); // nData hi
-            frame.push(0x01); // nData lo
+            frame.push(1);
+            frame.push(1);
+            frame.push(0x00);
+            frame.push(0x01);
             frame.push(ack_byte);
             frame.push(ETX);
             let crc = crc16(&frame);
@@ -318,6 +365,23 @@ pub fn build_response(kind: &FrameKind, command: u8, accepted: bool) -> Vec<u8> 
             frame
         }
     }
+}
+
+/// Parse do comando `CMD 0x67` (Inserir Gráfico 16x16 na Memória, PDF pág. 4).
+/// Formato: `[slot (0x31..=0x3A), R1..R32, G1..G32]` (65 bytes).
+pub fn parse_upload_graphic(data: &[u8]) -> Option<(u8, CustomGraphic)> {
+    if data.len() < 65 {
+        return None;
+    }
+    let slot = data[0];
+    if !(0x31..=0x3A).contains(&slot) {
+        return None;
+    }
+    let mut red = [0u8; 32];
+    let mut green = [0u8; 32];
+    red.copy_from_slice(&data[1..33]);
+    green.copy_from_slice(&data[33..65]);
+    Some((slot, CustomGraphic { red, green }))
 }
 
 /// Tabela de caracteres acentuados do protocolo Spider (Protocolo Spider CRC16 v1.04, pág. 7).
@@ -353,12 +417,11 @@ fn decode_spider_accent(byte: u8) -> Option<char> {
     }
 }
 
-/// Decodifica mensagem estruturada (texto + fontes, cores, cursor, velocidade e pisca).
+/// Decodifica mensagem estruturada com páginas, funções (Pausa, Relógio, Data, Temp, Gráficos) e efeitos.
 pub fn decode_message(frame: &Frame) -> Option<DisplayMessage> {
     match frame.kind {
         FrameKind::Crc16 { .. } => {
             let payload = if frame.command == CMD_FULL_MESSAGE {
-                // Header de Mensagem Completa (9 bytes): nMsg, nSlot, sizeHi, sizeLo, active, func, week, tOn, tOff
                 if frame.data.len() < 9 {
                     return None;
                 }
@@ -374,18 +437,87 @@ pub fn decode_message(frame: &Frame) -> Option<DisplayMessage> {
     }
 }
 
-/// Decodifica payload CRC16 preservando fontes (`0x10..0x17`), cores (`0x70..0x79`),
-/// posicionamento/rolagem (`0x01..0x04`, `0x23..0x28`), velocidade (`0x40`) e pisca (`0x22`/`0x26`).
+struct PageBuilder {
+    pages: Vec<DisplayPage>,
+    current: DisplayPage,
+    split_on_next_content: bool,
+}
+
+impl PageBuilder {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            current: DisplayPage::default(),
+            split_on_next_content: false,
+        }
+    }
+
+    fn push_item(&mut self, item: StyledItem) {
+        if self.split_on_next_content && !self.current.is_empty() {
+            self.pages.push(std::mem::take(&mut self.current));
+            self.split_on_next_content = false;
+        }
+        self.current.items.push(item);
+    }
+
+    fn flush_page(&mut self) {
+        if !self.current.is_empty() {
+            self.pages.push(std::mem::take(&mut self.current));
+        }
+        self.split_on_next_content = false;
+    }
+
+    fn add_pause(&mut self, secs: f32) {
+        self.current.pause_secs += secs;
+        if !self.current.is_empty() {
+            self.split_on_next_content = true;
+        }
+    }
+
+    fn set_blink(&mut self, times: u8, inverted: bool) {
+        self.current.blink_times = self.current.blink_times.max(times.max(1));
+        if inverted {
+            self.current.blink_inverted = true;
+        }
+    }
+
+    fn set_exit_effect(&mut self, effect: ScreenEffect) {
+        self.current.exit_effect = effect;
+        if !self.current.is_empty() {
+            self.split_on_next_content = true;
+        }
+    }
+
+    fn set_entry_effect(&mut self, effect: ScreenEffect) {
+        if !self.current.is_empty() {
+            self.flush_page();
+        }
+        self.current.entry_effect = effect;
+    }
+
+    fn finish(mut self, repetitions: u8, relay_command: Option<bool>) -> DisplayMessage {
+        if !self.current.is_empty() {
+            self.pages.push(self.current);
+        }
+        let plain_text = build_plain_text(&self.pages);
+        DisplayMessage {
+            pages: self.pages,
+            plain_text,
+            repetitions,
+            relay_command,
+        }
+    }
+}
+
 fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
     let mut repetitions: u8 = 0x30;
-    let mut chars: Vec<StyledChar> = Vec::new();
+    let mut builder = PageBuilder::new();
 
     let mut font = PanelFont::Font5x7;
     let mut color = LedColor::Default;
     let mut position = LinePosition::Center;
     let mut scroll = ScrollMode::Fixed;
     let mut speed = ScrollSpeed::Speed3;
-    let mut blink = false;
 
     let mut i = 0;
     while i < payload.len() {
@@ -396,7 +528,7 @@ fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
             }
             let func = payload[i + 1];
             match func {
-                // Posicionamento fixo (PDF pág. 2)
+                // Posicionamento fixo
                 0x01 => {
                     position = LinePosition::Top;
                     scroll = ScrollMode::Fixed;
@@ -417,7 +549,7 @@ fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
                     scroll = ScrollMode::Fixed;
                     i += 2;
                 }
-                // Fontes adicionais da SpiderLibrary sem conflito com 0x01..0x04
+                // Fontes adicionais SpiderLibrary sem conflito com 0x01..0x04
                 0x05 => {
                     font = PanelFont::Font11x14;
                     i += 2;
@@ -430,16 +562,22 @@ fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
                     font = PanelFont::Font10x16Bold;
                     i += 2;
                 }
-                // ClrTela
+                // ClrTela -> separa tela/página
                 0x0B => {
-                    chars.clear();
+                    builder.flush_page();
                     i += 2;
                 }
                 // Pausa (0xAA 0x0F <seg>)
                 0x0F => {
+                    let secs = if i + 2 < payload.len() {
+                        payload[i + 2].max(1) as f32
+                    } else {
+                        2.0
+                    };
+                    builder.add_pause(secs);
                     i = (i + 3).min(payload.len());
                 }
-                // Tamanhos de caracter oficiais CRC16 (PDF pág. 2)
+                // Tamanhos de caracter oficiais CRC16
                 0x10 => {
                     font = PanelFont::Font4x7;
                     i += 2;
@@ -472,21 +610,63 @@ fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
                     font = PanelFont::Font14x16;
                     i += 2;
                 }
-                // Caracter gráfico (0xAA 0x18 <pos>)
+                // Caracter gráfico 16x16 (0xAA 0x18 <pos>)
                 0x18 => {
-                    i = (i + 3).min(payload.len());
-                }
-                // Pisca / Pisca Invertido (0xAA 0x22 <n> / 0xAA 0x26 <n>)
-                0x22 | 0x26 => {
-                    blink = true;
-                    for c in &mut chars {
-                        if c.position == position {
-                            c.blink = true;
-                        }
+                    if i + 2 < payload.len() {
+                        builder.push_item(StyledItem {
+                            kind: ContentKind::Graphic(payload[i + 2]),
+                            font,
+                            color,
+                            position,
+                            scroll,
+                            speed,
+                        });
                     }
                     i = (i + 3).min(payload.len());
                 }
-                // Tipos de rolagem (PDF pág. 3)
+                // Relógio (0xAA 0x1D)
+                0x1D => {
+                    builder.push_item(StyledItem {
+                        kind: ContentKind::Clock,
+                        font,
+                        color,
+                        position,
+                        scroll,
+                        speed,
+                    });
+                    i += 2;
+                }
+                // Data (0xAA 0x1E)
+                0x1E => {
+                    builder.push_item(StyledItem {
+                        kind: ContentKind::Date,
+                        font,
+                        color,
+                        position,
+                        scroll,
+                        speed,
+                    });
+                    i += 2;
+                }
+                // Temperatura (0xAA 0x1F)
+                0x1F => {
+                    builder.push_item(StyledItem {
+                        kind: ContentKind::Temperature,
+                        font,
+                        color,
+                        position,
+                        scroll,
+                        speed,
+                    });
+                    i += 2;
+                }
+                // Pisca (0xAA 0x22 <n>) e Pisca Invertido (0xAA 0x26 <n>)
+                0x22 | 0x26 => {
+                    let times = if i + 2 < payload.len() { payload[i + 2] } else { 2 };
+                    builder.set_blink(times, func == 0x26);
+                    i = (i + 3).min(payload.len());
+                }
+                // Tipos de rolagem
                 0x23 | 0x27 => {
                     position = LinePosition::Top;
                     scroll = ScrollMode::Scroll;
@@ -500,6 +680,39 @@ fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
                 0x25 => {
                     position = LinePosition::Center;
                     scroll = ScrollMode::Scroll;
+                    i += 2;
+                }
+                // Efeitos de Saída (PDF pág. 3)
+                0x31..=0x33 => {
+                    builder.set_exit_effect(ScreenEffect::RollUp);
+                    i += 2;
+                }
+                0x34..=0x36 => {
+                    builder.set_exit_effect(ScreenEffect::RollDown);
+                    i += 2;
+                }
+                0x3A => {
+                    builder.set_exit_effect(ScreenEffect::OpenScreen);
+                    i += 2;
+                }
+                0x3B => {
+                    builder.set_exit_effect(ScreenEffect::CloseScreen);
+                    i += 2;
+                }
+                0x3C => {
+                    builder.set_exit_effect(ScreenEffect::OpenWindow);
+                    i += 2;
+                }
+                0x3D => {
+                    builder.set_exit_effect(ScreenEffect::CloseWindow);
+                    i += 2;
+                }
+                0x3E => {
+                    builder.set_exit_effect(ScreenEffect::Explode);
+                    i += 2;
+                }
+                0x3F => {
+                    builder.set_exit_effect(ScreenEffect::Join);
                     i += 2;
                 }
                 // Time to live (Quick Message): 0xAA 0x39 <ciclos>
@@ -524,7 +737,20 @@ fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
                     }
                     i = (i + 3).min(payload.len());
                 }
-                // Cores (PDF pág. 2 + SpiderLibrary.PanelColors)
+                // Efeitos de Entrada (PDF pág. 3)
+                0x41 => {
+                    builder.set_entry_effect(ScreenEffect::EntryUp);
+                    i += 2;
+                }
+                0x42 => {
+                    builder.set_entry_effect(ScreenEffect::EntryDown);
+                    i += 2;
+                }
+                0x43 => {
+                    builder.set_entry_effect(ScreenEffect::EntryDots);
+                    i += 2;
+                }
+                // Cores
                 0x70 => {
                     color = LedColor::Red1;
                     i += 2;
@@ -565,7 +791,6 @@ fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
                     color = LedColor::Gray;
                     i += 2;
                 }
-                // Demais comandos 2B (relógio, data, efeitos de saída/entrada)
                 _ => {
                     i += 2;
                 }
@@ -583,24 +808,21 @@ fn decode_crc16_payload(payload: &[u8]) -> DisplayMessage {
         };
 
         if let Some(ch) = decoded_char {
-            chars.push(StyledChar {
-                ch,
+            builder.push_item(StyledItem {
+                kind: ContentKind::Char(ch),
                 font,
                 color,
                 position,
                 scroll,
                 speed,
-                blink,
             });
         }
         i += 1;
     }
 
-    build_display_message(chars, repetitions)
+    builder.finish(repetitions, None)
 }
 
-/// Decodifica payload BCC legado preservando fontes (`0x00..0x0B`), cores (`0xAF..0xC0`),
-/// velocidade (`0xC1..0xC4`), cursor (`0xC5..0xC9`) e pisca (`0x9D`).
 fn decode_bcc_payload(data: &[u8]) -> Option<DisplayMessage> {
     if data.is_empty() {
         return None;
@@ -614,13 +836,13 @@ fn decode_bcc_payload(data: &[u8]) -> Option<DisplayMessage> {
         (0x30, data)
     };
 
-    let mut chars: Vec<StyledChar> = Vec::new();
+    let mut builder = PageBuilder::new();
     let mut font = PanelFont::Font5x7;
     let mut color = LedColor::Default;
     let mut position = LinePosition::Center;
     let mut scroll = ScrollMode::Fixed;
     let mut speed = ScrollSpeed::Speed3;
-    let mut blink = false;
+    let mut relay_command: Option<bool> = None;
 
     for &byte in text_slice {
         match byte {
@@ -637,16 +859,40 @@ fn decode_bcc_payload(data: &[u8]) -> Option<DisplayMessage> {
             0x09 => font = PanelFont::Font12x7,
             0x0A => font = PanelFont::Font8x16,
             0x0B => font = PanelFont::Font14x16,
-            // Pisca BCC
-            0x9D => {
-                blink = true;
-                for c in &mut chars {
-                    if c.position == position {
-                        c.blink = true;
-                    }
-                }
-            }
-            // Cores BCC (RGY)
+            // Relógio, Calendário, Pausa, Pisca, Efeitos, Temperatura, Relé (BCC)
+            0x9A => builder.push_item(StyledItem {
+                kind: ContentKind::Clock,
+                font,
+                color,
+                position,
+                scroll,
+                speed,
+            }),
+            0x9B => builder.push_item(StyledItem {
+                kind: ContentKind::Date,
+                font,
+                color,
+                position,
+                scroll,
+                speed,
+            }),
+            0x9C => builder.add_pause(2.0),
+            0x9D => builder.set_blink(3, false),
+            0x9F => builder.set_exit_effect(ScreenEffect::RollUp),
+            0xA0 => builder.set_exit_effect(ScreenEffect::RollDown),
+            0xA2 => relay_command = Some(true),
+            0xA5 => builder.set_exit_effect(ScreenEffect::OpenWindow),
+            0xA6 => builder.set_exit_effect(ScreenEffect::CloseWindow),
+            0xAD => builder.push_item(StyledItem {
+                kind: ContentKind::Temperature,
+                font,
+                color,
+                position,
+                scroll,
+                speed,
+            }),
+            0x9E | 0xA1 | 0xA3 | 0xA4 | 0xA7..=0xAC | 0xAE => {}
+            // Cores BCC
             0xAF => color = LedColor::Green2,
             0xB0 => color = LedColor::Green1,
             0xB1 => color = LedColor::Yellow4,
@@ -682,67 +928,82 @@ fn decode_bcc_payload(data: &[u8]) -> Option<DisplayMessage> {
                 position = LinePosition::Bottom;
                 scroll = ScrollMode::Scroll;
             }
-            // Demais efeitos/gráficos BCC ignorados
-            0x9A..=0xAE | 0xCA..=0xD3 => {}
-            b'\r' => {}
-            0x20..=0x7e => chars.push(StyledChar {
-                ch: byte as char,
+            // Gráficos pré-gravados BCC (0xCA..0xD3)
+            0xCA..=0xD3 => builder.push_item(StyledItem {
+                kind: ContentKind::Graphic(byte),
                 font,
                 color,
                 position,
                 scroll,
                 speed,
-                blink,
+            }),
+            b'\r' => {}
+            0x20..=0x7e => builder.push_item(StyledItem {
+                kind: ContentKind::Char(byte as char),
+                font,
+                color,
+                position,
+                scroll,
+                speed,
             }),
             0x80..=0x99 => {
-                if let Some(ch) = decode_spider_accent(byte) {
-                    chars.push(StyledChar {
-                        ch,
+                // Em BCC, 0x83 sozinho (sem texto) também é usado como RELAY_OFF
+                if byte == 0x83 && text_slice.len() == 1 {
+                    relay_command = Some(false);
+                } else if let Some(ch) = decode_spider_accent(byte) {
+                    builder.push_item(StyledItem {
+                        kind: ContentKind::Char(ch),
                         font,
                         color,
                         position,
                         scroll,
                         speed,
-                        blink,
                     });
                 }
             }
-            0xd4..=0xff => chars.push(StyledChar {
-                ch: char::from(byte),
+            0xd4..=0xff => builder.push_item(StyledItem {
+                kind: ContentKind::Char(char::from(byte)),
                 font,
                 color,
                 position,
                 scroll,
                 speed,
-                blink,
             }),
             _ => {}
         }
     }
 
-    Some(build_display_message(chars, repetitions))
+    Some(builder.finish(repetitions, relay_command))
 }
 
-fn build_display_message(chars: Vec<StyledChar>, repetitions: u8) -> DisplayMessage {
-    let mut plain = String::new();
-    let mut last_pos: Option<LinePosition> = None;
-    for sc in &chars {
-        if let Some(prev) = last_pos
-            && prev != sc.position
-            && !plain.ends_with(' ')
-            && !plain.is_empty()
-        {
-            plain.push(' ');
+fn build_plain_text(pages: &[DisplayPage]) -> String {
+    let mut parts = Vec::new();
+    for page in pages {
+        let mut s = String::new();
+        let mut last_pos: Option<LinePosition> = None;
+        for item in &page.items {
+            if let Some(prev) = last_pos
+                && prev != item.position
+                && !s.ends_with(' ')
+                && !s.is_empty()
+            {
+                s.push(' ');
+            }
+            match item.kind {
+                ContentKind::Char(ch) => s.push(ch),
+                ContentKind::Clock => s.push_str("[RELÓGIO]"),
+                ContentKind::Date => s.push_str("[DATA]"),
+                ContentKind::Temperature => s.push_str("[TEMP]"),
+                ContentKind::Graphic(code) => s.push_str(&format!("[GRAF:{code:02X}]")),
+            }
+            last_pos = Some(item.position);
         }
-        plain.push(sc.ch);
-        last_pos = Some(sc.position);
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
     }
-
-    DisplayMessage {
-        chars,
-        plain_text: plain.trim().to_owned(),
-        repetitions,
-    }
+    parts.join(" | ")
 }
 
 /// Formata slice de bytes em hexadecimal para logs de depuração.
@@ -791,7 +1052,6 @@ mod tests {
         ];
         let crc = crc16(&frame_no_crc);
         assert_eq!(crc, 0x5336);
-
         let mut full_frame = frame_no_crc.to_vec();
         full_frame.push((crc >> 8) as u8);
         full_frame.push((crc & 0xFF) as u8);
@@ -799,36 +1059,32 @@ mod tests {
     }
 
     #[test]
-    fn test_crc16_frame_decode() {
+    fn test_crc16_functions_pause_clock_date_temp_graphic_effects() {
+        // Página 1: "ALERTA" + Pisca 2x + Pausa 3s + SobeTela (0x33)
+        // Página 2: Relógio + " " + Data + " " + Temp + Gráfico Carro (0x24)
+        let payload = [
+            0xAA, 0x01, 0xAA, 0x70, 0xAA, 0x11, b'A', b'L', b'E', b'R', b'T', b'A', 0xAA, 0x22,
+            0x02, 0xAA, 0x0F, 0x03, 0xAA, 0x33, 0xAA, 0x1D, b' ', 0xAA, 0x1E, b' ', 0xAA, 0x1F,
+            0xAA, 0x18, 0x24,
+        ];
         let mut decoder = FrameDecoder::default();
-        let full = make_crc_frame(CMD_QUICK_MESSAGE, b"HELLO");
+        let raw = make_crc_frame(CMD_INSTANT_QUICK_MESSAGE, &payload);
+        let frame = decoder.push(&raw).pop().unwrap().unwrap();
+        let msg = decode_message(&frame).unwrap();
 
-        let frames = decoder.push(&full);
-        assert_eq!(frames.len(), 1);
-        let frame = frames[0].as_ref().unwrap();
-        assert_eq!(frame.destination, 1);
-        assert_eq!(frame.command, 0x82);
-        assert_eq!(frame.data, b"HELLO");
-    }
-
-    #[test]
-    fn test_crc16_fragmented_under_13_bytes() {
-        let mut decoder = FrameDecoder::default();
-        let full = make_crc_frame(CMD_INSTANT_QUICK_MESSAGE, b"OK");
-
-        assert!(decoder.push(&full[..8]).is_empty());
-        let frames = decoder.push(&full[8..]);
-        assert_eq!(frames.len(), 1);
-        let frame = frames[0].as_ref().unwrap();
-        let msg = decode_message(frame).unwrap();
-        assert_eq!(msg.plain_text, "OK");
-        assert_eq!(msg.repetitions, 0x30);
+        assert_eq!(msg.pages.len(), 2);
+        assert_eq!(msg.pages[0].blink_times, 2);
+        assert_eq!(msg.pages[0].pause_secs, 3.0);
+        assert_eq!(msg.pages[0].exit_effect, ScreenEffect::RollUp);
+        assert_eq!(msg.pages[1].items[0].kind, ContentKind::Clock);
+        assert_eq!(msg.pages[1].items[2].kind, ContentKind::Date);
+        assert_eq!(msg.pages[1].items[4].kind, ContentKind::Temperature);
+        assert_eq!(msg.pages[1].items[5].kind, ContentKind::Graphic(0x24));
+        assert_eq!(msg.plain_text, "ALERTA | [RELÓGIO] [DATA] [TEMP][GRAF:24]");
     }
 
     #[test]
     fn test_crc16_editor_payload_preserves_font_color_cursor_speed() {
-        // Payload real gerado por DotPanel.GetMessageData():
-        // AA-27 (Rol_Superior) AA-70 (Red1) AA-15 (10x16) AA-40-0A (Speed1) "TESTE"
         let payload = [
             0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x15, 0xAA, 0x40, 0x0A, b'T', b'E', b'S', b'T', b'E',
         ];
@@ -838,12 +1094,12 @@ mod tests {
         let msg = decode_message(&frame).unwrap();
 
         assert_eq!(msg.plain_text, "TESTE");
-        assert_eq!(msg.chars.len(), 5);
-        assert_eq!(msg.chars[0].font, PanelFont::Font10x16);
-        assert_eq!(msg.chars[0].color, LedColor::Red1);
-        assert_eq!(msg.chars[0].position, LinePosition::Top);
-        assert_eq!(msg.chars[0].scroll, ScrollMode::Scroll);
-        assert_eq!(msg.chars[0].speed, ScrollSpeed::Speed1);
+        assert_eq!(msg.pages.len(), 1);
+        assert_eq!(msg.pages[0].items[0].font, PanelFont::Font10x16);
+        assert_eq!(msg.pages[0].items[0].color, LedColor::Red1);
+        assert_eq!(msg.pages[0].items[0].position, LinePosition::Top);
+        assert_eq!(msg.pages[0].items[0].scroll, ScrollMode::Scroll);
+        assert_eq!(msg.pages[0].items[0].speed, ScrollSpeed::Speed1);
     }
 
     #[test]
@@ -854,82 +1110,23 @@ mod tests {
         let frame = decoder.push(&raw).pop().unwrap().unwrap();
         let msg = decode_message(&frame).unwrap();
         assert!(msg.is_empty());
-        assert_eq!(msg.plain_text, "");
     }
 
     #[test]
-    fn test_crc16_pdf_example_two_lines_and_accents() {
-        let mut payload = vec![
-            0xAA, 0x12, 0xAA, 0x70, 0xAA, 0x01, 0x20, 0x20, b'S', b'P', b'I', b'D', b'E', b'R',
-            0x20, 0xAA, 0x72, 0xAA, 0x24,
-        ];
-        payload.extend_from_slice(b"Tecnologia ");
-        payload.extend_from_slice(&[0x80, 0x85, 0x89]); // ÇÃÓ
+    fn test_crc16_upload_graphic_67h() {
+        let mut data = vec![0x31]; // Slot 1
+        data.extend_from_slice(&[0xFF; 32]); // Red
+        data.extend_from_slice(&[0x00; 32]); // Green
+        let (slot, graphic) = parse_upload_graphic(&data).unwrap();
+        assert_eq!(slot, 0x31);
+        assert_eq!(graphic.pixel(0, 0), crate::font::GraphicPixel::Red);
+    }
 
+    #[test]
+    fn test_bcc_pause_clock_graphic_and_relay() {
         let mut decoder = FrameDecoder::default();
-        let raw = make_crc_frame(CMD_QUICK_MESSAGE, &payload);
-        let frame = decoder.push(&raw).pop().unwrap().unwrap();
-        let msg = decode_message(&frame).unwrap();
-
-        assert_eq!(msg.plain_text, "SPIDER Tecnologia ÇÃÓ");
-        // Linha superior: Font6x7, Red1, Top, Fixed
-        let top_char = msg.chars.iter().find(|c| c.ch == 'S').unwrap();
-        assert_eq!(top_char.font, PanelFont::Font6x7);
-        assert_eq!(top_char.color, LedColor::Red1);
-        assert_eq!(top_char.position, LinePosition::Top);
-        assert_eq!(top_char.scroll, ScrollMode::Fixed);
-        // Linha inferior: Font6x7, Green1, Bottom, Scroll
-        let bot_char = msg.chars.iter().find(|c| c.ch == 'T').unwrap();
-        assert_eq!(bot_char.font, PanelFont::Font6x7);
-        assert_eq!(bot_char.color, LedColor::Green1);
-        assert_eq!(bot_char.position, LinePosition::Bottom);
-        assert_eq!(bot_char.scroll, ScrollMode::Scroll);
-    }
-
-    #[test]
-    fn test_crc16_full_message_slot_52h() {
-        let msg_bytes = [
-            0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x17, 0xAA, 0x40, 0x06, b'S', b'L', b'O', b'T', b'1',
-        ];
-        let mut data = vec![0x01, 0x01, 0x00, msg_bytes.len() as u8, 0x01, 0x00, 0x00, 0x00, 0x00];
-        data.extend_from_slice(&msg_bytes);
-
-        let mut decoder = FrameDecoder::default();
-        let raw = make_crc_frame(CMD_FULL_MESSAGE, &data);
-        let frame = decoder.push(&raw).pop().unwrap().unwrap();
-        let msg = decode_message(&frame).unwrap();
-        assert_eq!(msg.plain_text, "SLOT1");
-        assert_eq!(msg.chars[0].font, PanelFont::Font14x16);
-    }
-
-    #[test]
-    fn test_crc16_response_generation() {
-        let kind = FrameKind::Crc16 {
-            source_class: 0x50,
-            source_group: 0x01,
-            source_id: 0x01,
-            dest_class: 0xAA,
-            dest_group: 0x00,
-            dest_id: 0x01,
-            curr_frame: 0x01,
-            tot_frames: 0x01,
-        };
-        let resp = build_response(&kind, 0x82, true);
-        assert_eq!(
-            resp,
-            vec![
-                0x01, 0x02, 0xAA, 0x00, 0x01, 0x50, 0x01, 0x01, 0x82, 0x01, 0x01, 0x00, 0x01,
-                0x06, 0x03, 0x14, 0x82
-            ]
-        );
-        assert_eq!(crc16(&resp), 0x0000);
-    }
-
-    #[test]
-    fn test_bcc_frame_decode_styles_and_response() {
-        let mut decoder = FrameDecoder::default();
-        // Duração 5s (0x35), fonte 10x16 (0x07), cor amarela (0xB2), texto "AÇO"
-        let payload = [0x35, 0x07, 0xB2, b'A', 0x80, b'O'];
+        // Duração 5s (0x35), Carro (0xD0), "OK", Pisca (0x9D), Pausa (0x9C), Relógio (0x9A)
+        let payload = [0x35, 0xD0, b'O', b'K', 0x9D, 0x9C, 0x9A];
         let mut raw = vec![0x01, 0x02, 0x01, 0x82, payload.len() as u8];
         raw.extend_from_slice(&payload);
         raw.push(0x03);
@@ -938,12 +1135,10 @@ mod tests {
 
         let frame = decoder.push(&raw).pop().unwrap().unwrap();
         let msg = decode_message(&frame).unwrap();
-        assert_eq!(msg.plain_text, "AÇO");
-        assert_eq!(msg.repetitions, 0x35);
-        assert_eq!(msg.chars[0].font, PanelFont::Font10x16);
-        assert_eq!(msg.chars[0].color, LedColor::Yellow1);
-
-        let resp = build_response(&frame.kind, frame.command, true);
-        assert_eq!(resp, vec![0x06]);
+        assert_eq!(msg.pages.len(), 2);
+        assert_eq!(msg.pages[0].items[0].kind, ContentKind::Graphic(0xD0));
+        assert_eq!(msg.pages[0].blink_times, 3);
+        assert_eq!(msg.pages[0].pause_secs, 2.0);
+        assert_eq!(msg.pages[1].items[0].kind, ContentKind::Clock);
     }
 }

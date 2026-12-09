@@ -248,6 +248,101 @@ fn base_glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+/// Gráfico customizável 16x16 gravado na memória via CMD 0x67 (32B Vermelho + 32B Verde).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomGraphic {
+    pub red: [u8; 32],
+    pub green: [u8; 32],
+}
+
+/// Cor de pixel de um gráfico 16x16 (bicolor RGY).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicPixel {
+    Off,
+    Red,
+    Green,
+    Yellow,
+    Foreground,
+}
+
+impl CustomGraphic {
+    pub fn pixel(&self, x: usize, y: usize) -> GraphicPixel {
+        if x >= 16 || y >= 16 {
+            return GraphicPixel::Off;
+        }
+        let byte_idx = y * 2 + (x / 8);
+        let bit = 7 - (x % 8);
+        let r = (self.red[byte_idx] & (1 << bit)) != 0;
+        let g = (self.green[byte_idx] & (1 << bit)) != 0;
+        match (r, g) {
+            (true, true) => GraphicPixel::Yellow,
+            (true, false) => GraphicPixel::Red,
+            (false, true) => GraphicPixel::Green,
+            (false, false) => GraphicPixel::Off,
+        }
+    }
+}
+
+/// Gráficos pré-gravados de fábrica (Protocolo Spider CRC16 v1.04 pág. 5 + BCC).
+pub fn fixed_graphic_pixel(code: u8, x: usize, y: usize) -> GraphicPixel {
+    if x >= 16 || y >= 16 {
+        return GraphicPixel::Off;
+    }
+    let bitmap: [u16; 16] = match code {
+        // 0x20: SIGA (seta para frente/direita)
+        0x20 => [
+            0x0000, 0x0000, 0x0180, 0x03C0, 0x07E0, 0x0FF0, 0x1FF8, 0x03C0,
+            0x03C0, 0x03C0, 0x03C0, 0x03C0, 0x03C0, 0x03C0, 0x0000, 0x0000,
+        ],
+        // 0x21: PROIBIDO ESTACIONAR (círculo com corte + E)
+        0x21 => [
+            0x07E0, 0x1818, 0x2004, 0x4C02, 0x57C2, 0x9401, 0x9781, 0x9441,
+            0x9421, 0x97D1, 0x9009, 0x4006, 0x4002, 0x2004, 0x1818, 0x07E0,
+        ],
+        // 0x22 / 0xCA: TELEFONE
+        0x22 | 0xCA => [
+            0x0000, 0x0FF0, 0x3FFC, 0x781E, 0x700E, 0x0000, 0x03C0, 0x07E0,
+            0x1FF8, 0x3DB8, 0x3FF8, 0x3DB8, 0x3FF8, 0x3FFC, 0x0000, 0x0000,
+        ],
+        // 0x23: RECICLAGEM
+        0x23 => [
+            0x0000, 0x03C0, 0x07E0, 0x0C30, 0x1818, 0x0018, 0x301C, 0x700E,
+            0x3004, 0x1800, 0x1C38, 0x0FFE, 0x07FC, 0x0038, 0x0000, 0x0000,
+        ],
+        // 0x24 / 0xD0: CARRO
+        0x24 | 0xD0 => [
+            0x0000, 0x0000, 0x0000, 0x0000, 0x07E0, 0x0FF0, 0x1818, 0x3FFC,
+            0x7FFE, 0xFFFF, 0xFFFF, 0x7FFE, 0x3C3C, 0x1818, 0x0000, 0x0000,
+        ],
+        // 0xCB: CORAÇÃO (BCC)
+        0xCB => [
+            0x0000, 0x0000, 0x1C38, 0x3E7C, 0x7FFE, 0xFFFF, 0xFFFF, 0xFFFF,
+            0x7FFE, 0x3FFC, 0x1FF8, 0x0FF0, 0x07E0, 0x03C0, 0x0180, 0x0000,
+        ],
+        // 0xD2: CASA (BCC)
+        0xD2 => [
+            0x0180, 0x03C0, 0x07E0, 0x0FF0, 0x1FF8, 0x3FFC, 0x7FFE, 0xFFFF,
+            0x3FFC, 0x3FFC, 0x3C3C, 0x3C3C, 0x3C3C, 0x3FFC, 0x3FFC, 0x0000,
+        ],
+        // 0xD3: CHAVE (BCC)
+        0xD3 => [
+            0x0000, 0x0000, 0x0000, 0x0E00, 0x1100, 0x2080, 0x20FE, 0x20FF,
+            0x2095, 0x1105, 0x0E00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+        ],
+        // Fallback: ícone quadrado com borda
+        _ => [
+            0x0000, 0x7FFE, 0x4002, 0x5FFA, 0x500A, 0x53CA, 0x524A, 0x53CA,
+            0x500A, 0x5FFA, 0x4002, 0x7FFE, 0x0000, 0x0000, 0x0000, 0x0000,
+        ],
+    };
+
+    if (bitmap[y] & (1 << (15 - x))) != 0 {
+        GraphicPixel::Foreground
+    } else {
+        GraphicPixel::Off
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,11 +1,15 @@
-use crate::font;
-use crate::protocol::{DisplayMessage, LedColor, LinePosition, ScrollMode, StyledChar};
+use crate::clock::PanelClock;
+use crate::font::{self, CustomGraphic, GraphicPixel, PanelFont};
+use crate::protocol::{
+    ContentKind, DisplayMessage, DisplayPage, LedColor, LinePosition, ScreenEffect, ScrollMode,
+    ScrollSpeed,
+};
 use crate::transport::{
     self, DataBitsSetting, EmulatorConfig, ParitySetting, StopBitsSetting, TransportKind,
     WorkerEvent, WorkerHandle,
 };
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -13,6 +17,8 @@ use std::time::{Duration, Instant};
 const CONFIG_FILE: &str = "spider-emulator.json";
 const MATRIX_COLUMNS: usize = 64;
 const MATRIX_ROWS: usize = 16;
+const EFFECT_DURATION_SECS: f32 = 0.55;
+const BLINK_HALF_CYCLE_SECS: f32 = 0.28;
 
 pub struct EmulatorApp {
     config: EmulatorConfig,
@@ -23,7 +29,10 @@ pub struct EmulatorApp {
     logs: VecDeque<String>,
     message: DisplayMessage,
     expires_at: Option<Instant>,
-    scroll_started: Instant,
+    started_at: Instant,
+    clock: PanelClock,
+    custom_graphics: HashMap<u8, CustomGraphic>,
+    relay_active: bool,
     serial_ports: Vec<String>,
     config_feedback: String,
 }
@@ -43,12 +52,16 @@ impl Default for EmulatorApp {
             status: "Desconectado".to_owned(),
             logs: VecDeque::new(),
             message: DisplayMessage {
-                chars: Vec::new(),
+                pages: Vec::new(),
                 plain_text: String::new(),
                 repetitions: 0x30,
+                relay_command: None,
             },
             expires_at: None,
-            scroll_started: Instant::now(),
+            started_at: Instant::now(),
+            clock: PanelClock::default(),
+            custom_graphics: HashMap::new(),
+            relay_active: false,
             serial_ports: Vec::new(),
             config_feedback: String::new(),
         }
@@ -65,18 +78,35 @@ impl EmulatorApp {
                 }
                 WorkerEvent::Log(log) => self.push_log(log),
                 WorkerEvent::ShowMessage(msg) => {
+                    if let Some(relay) = msg.relay_command {
+                        self.relay_active = relay;
+                        self.push_log(if relay {
+                            "Relé/Bip acionado.".to_owned()
+                        } else {
+                            "Relé/Bip desligado.".to_owned()
+                        });
+                    }
                     let repetitions = msg.repetitions;
-                    self.message = msg;
-                    self.scroll_started = Instant::now();
-                    self.expires_at = if repetitions <= 0x30 {
-                        None
-                    } else {
-                        Some(Instant::now() + Duration::from_secs((repetitions - 0x30) as u64))
-                    };
+                    // Se o pacote só trouxe comando de relé sem conteúdo visual, mantém a tela atual
+                    if !msg.is_empty() || msg.relay_command.is_none() {
+                        self.message = msg;
+                        self.started_at = Instant::now();
+                        self.expires_at = if repetitions <= 0x30 {
+                            None
+                        } else {
+                            Some(Instant::now() + Duration::from_secs((repetitions - 0x30) as u64))
+                        };
+                    }
                 }
                 WorkerEvent::ClearQuickMessage => {
                     self.message.clear();
                     self.expires_at = None;
+                }
+                WorkerEvent::SetClock(dt) => {
+                    self.clock.set(dt);
+                }
+                WorkerEvent::UploadGraphic { slot, graphic } => {
+                    self.custom_graphics.insert(slot, graphic);
                 }
                 WorkerEvent::Finished => {
                     let _ = self.worker.take();
@@ -177,7 +207,16 @@ impl EmulatorApp {
                         ui.selectable_value(&mut self.config.panel_color, color.to_owned(), color);
                     }
                 });
-            ui.label("Tricolor/RGB respeita cor enviada no protocolo");
+            ui.add_space(12.0);
+            ui.label("Sensor Temp.");
+            ui.add(egui::DragValue::new(&mut self.config.simulated_temp_c).range(-20..=80).suffix(" °C"));
+            ui.add_space(12.0);
+            ui.label(format!(
+                "Relógio: {} {} | Relé: {}",
+                self.clock.format_date(),
+                self.clock.format_time(),
+                if self.relay_active { "ATIVO" } else { "OFF" }
+            ));
         });
 
         ui.horizontal(|ui| {
@@ -265,9 +304,17 @@ impl eframe::App for EmulatorApp {
         self.poll_events();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Emulador de Letreiro Spider");
-            ui.label("Dispositivo virtual 16×64: recebe quadros BCC e CRC16 com fontes, cores e rolagem.");
+            ui.label("Dispositivo virtual 16×64: BCC/CRC16, fontes, cores, pausa, relógio, data, temperatura, gráficos e efeitos.");
             ui.add_space(8.0);
-            draw_sign(ui, &self.message, &self.config.panel_color, self.scroll_started);
+            draw_sign(
+                ui,
+                &self.message,
+                &self.config.panel_color,
+                self.started_at,
+                &self.clock,
+                self.config.simulated_temp_c,
+                &self.custom_graphics,
+            );
             let repetitions = if self.message.repetitions <= 0x30 {
                 "permanente".to_owned()
             } else {
@@ -277,8 +324,9 @@ impl eframe::App for EmulatorApp {
                 "Sem mensagem ativa".to_owned()
             } else {
                 format!(
-                    "Exibindo ({repetitions}, fonte {}): {}",
+                    "Exibindo ({repetitions}, fonte {}, {} pág.): {}",
                     self.message.primary_font_label(),
+                    self.message.pages.len(),
                     self.message.plain_text
                 )
             });
@@ -303,7 +351,229 @@ impl eframe::App for EmulatorApp {
     }
 }
 
-fn draw_sign(ui: &mut egui::Ui, message: &DisplayMessage, panel_color: &str, started: Instant) {
+#[derive(Clone)]
+enum RenderGlyph {
+    Char { ch: char, font: PanelFont },
+    Graphic { code: u8 },
+}
+
+#[derive(Clone)]
+struct RenderCell {
+    glyph: RenderGlyph,
+    color: LedColor,
+    position: LinePosition,
+    scroll: ScrollMode,
+    speed: ScrollSpeed,
+}
+
+impl RenderCell {
+    fn dimensions(&self) -> (usize, usize) {
+        match self.glyph {
+            RenderGlyph::Char { font, .. } => font.dimensions(),
+            RenderGlyph::Graphic { .. } => (16, 16),
+        }
+    }
+
+    fn advance(&self) -> usize {
+        match self.glyph {
+            RenderGlyph::Char { font, .. } => font.advance(),
+            RenderGlyph::Graphic { .. } => 17,
+        }
+    }
+
+    fn is_full_height(&self) -> bool {
+        match self.glyph {
+            RenderGlyph::Char { font, .. } => font.is_full_height(),
+            RenderGlyph::Graphic { .. } => true,
+        }
+    }
+}
+
+fn expand_page_cells(page: &DisplayPage, clock: &PanelClock, temp_c: i32) -> Vec<RenderCell> {
+    let mut out = Vec::new();
+    for item in &page.items {
+        match item.kind {
+            ContentKind::Char(ch) => out.push(RenderCell {
+                glyph: RenderGlyph::Char { ch, font: item.font },
+                color: item.color,
+                position: item.position,
+                scroll: item.scroll,
+                speed: item.speed,
+            }),
+            ContentKind::Clock => {
+                for ch in clock.format_time().chars() {
+                    out.push(RenderCell {
+                        glyph: RenderGlyph::Char { ch, font: item.font },
+                        color: item.color,
+                        position: item.position,
+                        scroll: item.scroll,
+                        speed: item.speed,
+                    });
+                }
+            }
+            ContentKind::Date => {
+                for ch in clock.format_date().chars() {
+                    out.push(RenderCell {
+                        glyph: RenderGlyph::Char { ch, font: item.font },
+                        color: item.color,
+                        position: item.position,
+                        scroll: item.scroll,
+                        speed: item.speed,
+                    });
+                }
+            }
+            ContentKind::Temperature => {
+                for ch in format!("{temp_c}°C").chars() {
+                    out.push(RenderCell {
+                        glyph: RenderGlyph::Char { ch, font: item.font },
+                        color: item.color,
+                        position: item.position,
+                        scroll: item.scroll,
+                        speed: item.speed,
+                    });
+                }
+            }
+            ContentKind::Graphic(code) => out.push(RenderCell {
+                glyph: RenderGlyph::Graphic { code },
+                color: item.color,
+                position: item.position,
+                scroll: item.scroll,
+                speed: item.speed,
+            }),
+        }
+    }
+    out
+}
+
+struct PageTiming {
+    entry_dur: f32,
+    scroll_in_dur: f32,
+    hold_dur: f32,
+    scroll_out_dur: f32,
+    exit_dur: f32,
+    wants_scroll: bool,
+    total_cols: usize,
+    speed: f32,
+}
+
+impl PageTiming {
+    fn total(&self) -> f32 {
+        (self.entry_dur + self.scroll_in_dur + self.hold_dur + self.scroll_out_dur + self.exit_dur)
+            .max(0.5)
+    }
+}
+
+fn lane_width(cells: &[&RenderCell]) -> usize {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, c)| if i + 1 == cells.len() { c.dimensions().0 } else { c.advance() })
+        .sum()
+}
+
+fn compute_page_timing(page: &DisplayPage, cells: &[RenderCell], multi_page: bool) -> PageTiming {
+    let top: Vec<&RenderCell> = cells.iter().filter(|c| c.position == LinePosition::Top).collect();
+    let bot: Vec<&RenderCell> = cells.iter().filter(|c| c.position == LinePosition::Bottom).collect();
+    let ctr: Vec<&RenderCell> = cells
+        .iter()
+        .filter(|c| matches!(c.position, LinePosition::Center | LinePosition::Full))
+        .collect();
+
+    let mut max_cols = 0usize;
+    let mut wants_scroll = false;
+    let mut speed = ScrollSpeed::Speed3.cols_per_sec();
+    for lane in [&top, &bot, &ctr] {
+        if lane.is_empty() {
+            continue;
+        }
+        let w = lane_width(lane);
+        max_cols = max_cols.max(w);
+        if lane.iter().any(|c| c.scroll == ScrollMode::Scroll) || w > MATRIX_COLUMNS {
+            wants_scroll = true;
+            speed = lane[0].speed.cols_per_sec();
+        }
+    }
+
+    let entry_dur = if page.entry_effect != ScreenEffect::None {
+        EFFECT_DURATION_SECS
+    } else {
+        0.0
+    };
+    let exit_dur = if page.exit_effect != ScreenEffect::None {
+        EFFECT_DURATION_SECS
+    } else {
+        0.0
+    };
+    let blink_dur = (page.blink_times as f32) * (BLINK_HALF_CYCLE_SECS * 2.0);
+    let has_hold = page.pause_secs > 0.0 || page.blink_times > 0;
+
+    if wants_scroll {
+        if has_hold {
+            // Entra rolando até encaixar na tela, congela durante Pausa/Pisca, depois sai
+            let target_x = if max_cols <= MATRIX_COLUMNS {
+                ((MATRIX_COLUMNS - max_cols) as f32) / 2.0
+            } else {
+                0.0
+            };
+            let scroll_in_dur = ((MATRIX_COLUMNS as f32) - target_x).max(0.0) / speed;
+            let hold_dur = page.pause_secs.max(blink_dur);
+            let scroll_out_dur = if exit_dur > 0.0 {
+                0.0
+            } else {
+                (target_x + max_cols as f32).max(0.0) / speed
+            };
+            PageTiming {
+                entry_dur,
+                scroll_in_dur,
+                hold_dur,
+                scroll_out_dur,
+                exit_dur,
+                wants_scroll: true,
+                total_cols: max_cols,
+                speed,
+            }
+        } else {
+            let full_scroll = (max_cols + MATRIX_COLUMNS) as f32 / speed;
+            PageTiming {
+                entry_dur,
+                scroll_in_dur: full_scroll,
+                hold_dur: 0.0,
+                scroll_out_dur: 0.0,
+                exit_dur,
+                wants_scroll: true,
+                total_cols: max_cols,
+                speed,
+            }
+        }
+    } else {
+        let min_hold = if multi_page || exit_dur > 0.0 || entry_dur > 0.0 {
+            3.0
+        } else {
+            2.0
+        };
+        let hold_dur = page.pause_secs.max(blink_dur).max(min_hold);
+        PageTiming {
+            entry_dur,
+            scroll_in_dur: 0.0,
+            hold_dur,
+            scroll_out_dur: 0.0,
+            exit_dur,
+            wants_scroll: false,
+            total_cols: max_cols,
+            speed,
+        }
+    }
+}
+
+fn draw_sign(
+    ui: &mut egui::Ui,
+    message: &DisplayMessage,
+    panel_color: &str,
+    started_at: Instant,
+    clock: &PanelClock,
+    temp_c: i32,
+    custom_graphics: &HashMap<u8, CustomGraphic>,
+) {
     let available = ui.available_width().max(420.0);
     let desired = Vec2::new(available, 205.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
@@ -325,34 +595,36 @@ fn draw_sign(ui: &mut egui::Ui, message: &DisplayMessage, panel_color: &str, sta
         rect.center().y - pitch * MATRIX_ROWS as f32 / 2.0,
     );
 
-    // Framebuffer da matriz LED 16x64 (None = LED apagado, Some(cor) = LED aceso)
     let mut framebuffer = [[Option::<Color32>::None; MATRIX_COLUMNS]; MATRIX_ROWS];
 
     if !message.is_empty() {
-        let elapsed = started.elapsed().as_secs_f32();
-        let blink_visible = ((elapsed * 1000.0) as u64 / 350).is_multiple_of(2);
-
-        let top_lane: Vec<&StyledChar> = message
-            .chars
+        let multi_page = message.pages.len() > 1;
+        let expanded: Vec<(Vec<RenderCell>, PageTiming)> = message
+            .pages
             .iter()
-            .filter(|c| c.position == LinePosition::Top)
-            .collect();
-        let bottom_lane: Vec<&StyledChar> = message
-            .chars
-            .iter()
-            .filter(|c| c.position == LinePosition::Bottom)
-            .collect();
-        let center_lane: Vec<&StyledChar> = message
-            .chars
-            .iter()
-            .filter(|c| matches!(c.position, LinePosition::Center | LinePosition::Full))
+            .map(|p| {
+                let cells = expand_page_cells(p, clock, temp_c);
+                let timing = compute_page_timing(p, &cells, multi_page);
+                (cells, timing)
+            })
             .collect();
 
-        for lane in [&top_lane, &bottom_lane, &center_lane] {
-            if !lane.is_empty() {
-                rasterize_lane(lane, panel_color, elapsed, blink_visible, &mut framebuffer);
+        let total_cycle: f32 = expanded.iter().map(|(_, t)| t.total()).sum::<f32>().max(0.5);
+        let mut cursor_t = started_at.elapsed().as_secs_f32() % total_cycle;
+
+        let mut active_idx = 0;
+        for (idx, (_, t)) in expanded.iter().enumerate() {
+            let dur = t.total();
+            if cursor_t < dur || idx + 1 == expanded.len() {
+                active_idx = idx;
+                break;
             }
+            cursor_t -= dur;
         }
+
+        let page = &message.pages[active_idx];
+        let (cells, timing) = &expanded[active_idx];
+        render_page(page, cells, timing, cursor_t, panel_color, custom_graphics, &mut framebuffer);
     }
 
     let led_off = Color32::from_rgb(36, 32, 28);
@@ -373,49 +645,118 @@ fn draw_sign(ui: &mut egui::Ui, message: &DisplayMessage, panel_color: &str, sta
     }
 }
 
-fn rasterize_lane(
-    lane: &[&StyledChar],
+fn render_page(
+    page: &DisplayPage,
+    cells: &[RenderCell],
+    timing: &PageTiming,
+    page_t: f32,
     panel_color: &str,
-    elapsed: f32,
-    blink_visible: bool,
+    custom_graphics: &HashMap<u8, CustomGraphic>,
     framebuffer: &mut [[Option<Color32>; MATRIX_COLUMNS]; MATRIX_ROWS],
 ) {
-    let total_cols: usize = lane
-        .iter()
-        .enumerate()
-        .map(|(idx, sc)| {
-            if idx + 1 == lane.len() {
-                sc.font.dimensions().0
-            } else {
-                sc.font.advance()
-            }
-        })
-        .sum();
+    let t_after_entry = (page_t - timing.entry_dur).max(0.0);
+    let in_entry = timing.entry_dur > 0.0 && page_t < timing.entry_dur;
+    let entry_progress = if in_entry { (page_t / timing.entry_dur).clamp(0.0, 1.0) } else { 1.0 };
 
+    let hold_start = timing.entry_dur + timing.scroll_in_dur;
+    let hold_end = hold_start + timing.hold_dur;
+    let exit_start = hold_end + timing.scroll_out_dur;
+    let in_hold = page_t >= hold_start && page_t < hold_end;
+    let in_exit = timing.exit_dur > 0.0 && page_t >= exit_start;
+    let exit_progress = if in_exit {
+        ((page_t - exit_start) / timing.exit_dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Tempo de rolagem efetivo (congela durante entrada, pausa e saída)
+    let scroll_time = if in_entry {
+        0.0
+    } else if page_t < hold_start {
+        t_after_entry
+    } else if in_hold {
+        timing.scroll_in_dur
+    } else {
+        timing.scroll_in_dur + (page_t - hold_end).min(timing.scroll_out_dur)
+    };
+
+    let top_lane: Vec<&RenderCell> = cells.iter().filter(|c| c.position == LinePosition::Top).collect();
+    let bot_lane: Vec<&RenderCell> = cells.iter().filter(|c| c.position == LinePosition::Bottom).collect();
+    let ctr_lane: Vec<&RenderCell> = cells
+        .iter()
+        .filter(|c| matches!(c.position, LinePosition::Center | LinePosition::Full))
+        .collect();
+
+    for lane in [&top_lane, &bot_lane, &ctr_lane] {
+        if !lane.is_empty() {
+            rasterize_lane(lane, panel_color, scroll_time, custom_graphics, framebuffer);
+        }
+    }
+
+    // Pisca / Pisca Invertido durante a fase de pausa/hold
+    if page.blink_times > 0 && in_hold {
+        let hold_elapsed = page_t - hold_start;
+        let half_cycles = (hold_elapsed / BLINK_HALF_CYCLE_SECS) as u32;
+        let max_half_cycles = (page.blink_times as u32) * 2;
+        if half_cycles < max_half_cycles && !half_cycles.is_multiple_of(2) {
+            if page.blink_inverted {
+                let fallback = resolve_led_color(panel_color, LedColor::Default, 0);
+                for row in framebuffer.iter_mut() {
+                    for px in row.iter_mut() {
+                        *px = if px.is_some() { None } else { Some(fallback) };
+                    }
+                }
+            } else {
+                for row in framebuffer.iter_mut() {
+                    row.fill(None);
+                }
+            }
+        }
+    }
+
+    if in_entry {
+        apply_entry_effect(page.entry_effect, entry_progress, framebuffer);
+    }
+    if in_exit {
+        apply_exit_effect(page.exit_effect, exit_progress, framebuffer);
+    }
+    let _ = timing.total_cols + timing.wants_scroll as usize + timing.speed as usize;
+}
+
+fn rasterize_lane(
+    lane: &[&RenderCell],
+    panel_color: &str,
+    scroll_time: f32,
+    custom_graphics: &HashMap<u8, CustomGraphic>,
+    framebuffer: &mut [[Option<Color32>; MATRIX_COLUMNS]; MATRIX_ROWS],
+) {
+    let total_cols = lane_width(lane);
     let wants_scroll =
         lane.iter().any(|c| c.scroll == ScrollMode::Scroll) || total_cols > MATRIX_COLUMNS;
     let speed = lane[0].speed.cols_per_sec();
 
     let start_col: f32 = if wants_scroll {
         let cycle = (total_cols + MATRIX_COLUMNS) as f32;
-        MATRIX_COLUMNS as f32 - (elapsed * speed) % cycle
-    } else if lane.first().is_some_and(|c| c.ch == ' ') {
-        // Texto fixo com espaços iniciais (ex: alinhamento manual do Editor) mantém alinhamento à esquerda
+        MATRIX_COLUMNS as f32 - (scroll_time * speed) % cycle
+    } else if lane
+        .first()
+        .is_some_and(|c| matches!(c.glyph, RenderGlyph::Char { ch: ' ', .. }))
+    {
         0.0
     } else {
-        ((MATRIX_COLUMNS - total_cols) as f32) / 2.0
+        ((MATRIX_COLUMNS.saturating_sub(total_cols)) as f32) / 2.0
     };
 
     let mut cursor_x = start_col.floor() as isize;
-    for sc in lane {
-        let (w, h) = sc.font.dimensions();
-        let advance = sc.font.advance() as isize;
+    for cell in lane {
+        let (w, h) = cell.dimensions();
+        let advance = cell.advance() as isize;
 
-        if !(sc.blink && !blink_visible) && cursor_x + w as isize > 0 && cursor_x < MATRIX_COLUMNS as isize {
-            let y_offset = if sc.font.is_full_height() {
+        if cursor_x + w as isize > 0 && cursor_x < MATRIX_COLUMNS as isize {
+            let y_offset = if cell.is_full_height() {
                 (MATRIX_ROWS.saturating_sub(h)) / 2
             } else {
-                match sc.position {
+                match cell.position {
                     LinePosition::Top => 0,
                     LinePosition::Bottom => MATRIX_ROWS.saturating_sub(h),
                     LinePosition::Center | LinePosition::Full => (MATRIX_ROWS.saturating_sub(h)) / 2,
@@ -432,15 +773,183 @@ fn rasterize_lane(
                     if !(0..MATRIX_COLUMNS as isize).contains(&col) {
                         continue;
                     }
-                    if font::glyph_pixel(sc.ch, sc.font, gx, gy) {
-                        let led_color = resolve_led_color(panel_color, sc.color, row);
-                        framebuffer[row][col as usize] = Some(led_color);
+                    match cell.glyph {
+                        RenderGlyph::Char { ch, font } => {
+                            if font::glyph_pixel(ch, font, gx, gy) {
+                                framebuffer[row][col as usize] =
+                                    Some(resolve_led_color(panel_color, cell.color, row));
+                            }
+                        }
+                        RenderGlyph::Graphic { code } => {
+                            let gp = if let Some(custom) = custom_graphics.get(&code) {
+                                custom.pixel(gx, gy)
+                            } else {
+                                font::fixed_graphic_pixel(code, gx, gy)
+                            };
+                            let led = match gp {
+                                GraphicPixel::Off => None,
+                                GraphicPixel::Red => {
+                                    Some(resolve_led_color(panel_color, LedColor::Red1, row))
+                                }
+                                GraphicPixel::Green => {
+                                    Some(resolve_led_color(panel_color, LedColor::Green1, row))
+                                }
+                                GraphicPixel::Yellow => {
+                                    Some(resolve_led_color(panel_color, LedColor::Yellow1, row))
+                                }
+                                GraphicPixel::Foreground => {
+                                    Some(resolve_led_color(panel_color, cell.color, row))
+                                }
+                            };
+                            if let Some(c) = led {
+                                framebuffer[row][col as usize] = Some(c);
+                            }
+                        }
                     }
                 }
             }
         }
-
         cursor_x += advance;
+    }
+}
+
+fn apply_entry_effect(
+    effect: ScreenEffect,
+    progress: f32,
+    fb: &mut [[Option<Color32>; MATRIX_COLUMNS]; MATRIX_ROWS],
+) {
+    match effect {
+        ScreenEffect::EntryUp => {
+            let visible_from = ((1.0 - progress) * MATRIX_ROWS as f32).round() as usize;
+            for row in fb.iter_mut().take(visible_from.min(MATRIX_ROWS)) {
+                row.fill(None);
+            }
+        }
+        ScreenEffect::EntryDown => {
+            let visible_rows = (progress * MATRIX_ROWS as f32).round() as usize;
+            for row in fb.iter_mut().skip(visible_rows.min(MATRIX_ROWS)) {
+                row.fill(None);
+            }
+        }
+        ScreenEffect::EntryDots => {
+            let threshold = (progress * 100.0) as usize;
+            for (r, row) in fb.iter_mut().enumerate() {
+                for (c, px) in row.iter_mut().enumerate() {
+                    let hash = (r * 37 + c * 73 + r * c * 11) % 100;
+                    if hash >= threshold {
+                        *px = None;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_exit_effect(
+    effect: ScreenEffect,
+    progress: f32,
+    fb: &mut [[Option<Color32>; MATRIX_COLUMNS]; MATRIX_ROWS],
+) {
+    let snapshot = *fb;
+    match effect {
+        ScreenEffect::RollUp => {
+            let shift = (progress * MATRIX_ROWS as f32).round() as usize;
+            for (r, row) in fb.iter_mut().enumerate() {
+                if r + shift < MATRIX_ROWS {
+                    *row = snapshot[r + shift];
+                } else {
+                    row.fill(None);
+                }
+            }
+        }
+        ScreenEffect::RollDown => {
+            let shift = (progress * MATRIX_ROWS as f32).round() as usize;
+            for (r, row) in fb.iter_mut().enumerate() {
+                if r >= shift {
+                    *row = snapshot[r - shift];
+                } else {
+                    row.fill(None);
+                }
+            }
+        }
+        ScreenEffect::OpenScreen => {
+            let shift = (progress * 8.0).round() as usize;
+            for (r, row) in fb.iter_mut().enumerate() {
+                if r < 8 {
+                    if r + shift < 8 {
+                        *row = snapshot[r + shift];
+                    } else {
+                        row.fill(None);
+                    }
+                } else if r >= 8 + shift {
+                    *row = snapshot[r - shift];
+                } else {
+                    row.fill(None);
+                }
+            }
+        }
+        ScreenEffect::CloseScreen => {
+            let shift = (progress * 8.0).round() as usize;
+            for (r, row) in fb.iter_mut().enumerate() {
+                if r < 8 {
+                    if r >= shift {
+                        *row = snapshot[r - shift];
+                    } else {
+                        row.fill(None);
+                    }
+                } else if r + shift < MATRIX_ROWS {
+                    *row = snapshot[r + shift];
+                } else {
+                    row.fill(None);
+                }
+            }
+        }
+        ScreenEffect::OpenWindow => {
+            let half = (progress * (MATRIX_COLUMNS as f32 / 2.0)).round() as isize;
+            let mid = (MATRIX_COLUMNS / 2) as isize;
+            for row in fb.iter_mut() {
+                for (c, px) in row.iter_mut().enumerate() {
+                    if (c as isize - mid).abs() < half {
+                        *px = None;
+                    }
+                }
+            }
+        }
+        ScreenEffect::CloseWindow => {
+            let keep = ((1.0 - progress) * (MATRIX_COLUMNS as f32 / 2.0)).round() as isize;
+            let mid = (MATRIX_COLUMNS / 2) as isize;
+            for row in fb.iter_mut() {
+                for (c, px) in row.iter_mut().enumerate() {
+                    if (c as isize - mid).abs() > keep {
+                        *px = None;
+                    }
+                }
+            }
+        }
+        ScreenEffect::Explode => {
+            let rx = (progress * 32.0).round() as isize;
+            let ry = (progress * 8.0).round() as isize;
+            for (r, row) in fb.iter_mut().enumerate() {
+                for (c, px) in row.iter_mut().enumerate() {
+                    if (c as isize - 32).abs() < rx && (r as isize - 8).abs() < ry {
+                        *px = None;
+                    }
+                }
+            }
+        }
+        ScreenEffect::Join => {
+            let rx = ((1.0 - progress) * 32.0).round() as isize;
+            let ry = ((1.0 - progress) * 8.0).round() as isize;
+            for (r, row) in fb.iter_mut().enumerate() {
+                for (c, px) in row.iter_mut().enumerate() {
+                    if (c as isize - 32).abs() > rx || (r as isize - 8).abs() > ry {
+                        *px = None;
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
