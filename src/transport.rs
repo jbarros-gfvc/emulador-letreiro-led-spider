@@ -42,6 +42,8 @@ pub struct EmulatorConfig {
     pub tcp_port: u16,
     pub panel_color: String,
     pub simulated_temp_c: i32,
+    pub panel_lines: u8,
+    pub panel_columns: u16,
 }
 
 impl Default for EmulatorConfig {
@@ -58,6 +60,32 @@ impl Default for EmulatorConfig {
             tcp_port: 5000,
             panel_color: "Tricolor (RGY)".to_owned(),
             simulated_temp_c: 25,
+            panel_lines: 1,
+            panel_columns: 64,
+        }
+    }
+}
+
+impl EmulatorConfig {
+    /// Normaliza dimensões do painel para valores suportados (1-2 linhas, 64/96/128 colunas).
+    pub fn sanitize_layout(&mut self) {
+        if self.panel_lines != 1 && self.panel_lines != 2 {
+            self.panel_lines = 1;
+        }
+        if !matches!(self.panel_columns, 64 | 96 | 128) {
+            self.panel_columns = 64;
+        }
+    }
+
+    pub fn matrix_rows(&self) -> usize {
+        (self.panel_lines.clamp(1, 2) as usize) * 16
+    }
+
+    pub fn matrix_columns(&self) -> usize {
+        match self.panel_columns {
+            96 => 96,
+            128 => 128,
+            _ => 64,
         }
     }
 }
@@ -276,6 +304,33 @@ fn process_frame(frame: &Frame, panel_address: u8, events: &Sender<WorkerEvent>)
             None => (false, "Gráfico (67h) inválido (esperado slot 31h..3Ah + 64 bytes).".to_owned()),
         },
         other => (false, format!("Comando {other:02X}h não implementado; NAK enviado.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_panel_layout_dimensions() {
+        let mut cfg = EmulatorConfig::default();
+        assert_eq!((cfg.matrix_rows(), cfg.matrix_columns()), (16, 64));
+
+        cfg.panel_lines = 2;
+        cfg.panel_columns = 96;
+        cfg.sanitize_layout();
+        assert_eq!((cfg.matrix_rows(), cfg.matrix_columns()), (32, 96));
+
+        cfg.panel_lines = 2;
+        cfg.panel_columns = 128;
+        cfg.sanitize_layout();
+        assert_eq!((cfg.matrix_rows(), cfg.matrix_columns()), (32, 128));
+
+        // Valores inválidos voltam ao padrão seguro
+        cfg.panel_lines = 5;
+        cfg.panel_columns = 50;
+        cfg.sanitize_layout();
+        assert_eq!((cfg.matrix_rows(), cfg.matrix_columns()), (16, 64));
     }
 }
 
