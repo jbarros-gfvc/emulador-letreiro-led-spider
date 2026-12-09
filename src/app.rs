@@ -357,7 +357,17 @@ fn draw_sign(ui: &mut egui::Ui, message: &str, color_name: &str, started: Instan
 }
 
 fn glyph_for(ch: char) -> [u8; 7] {
-    match ch {
+    let normalized = match ch {
+        'Á' | 'À' | 'Â' | 'Ã' => 'A',
+        'É' | 'Ê' => 'E',
+        'Í' => 'I',
+        'Ó' | 'Ô' | 'Õ' => 'O',
+        'Ú' => 'U',
+        'Ç' => 'C',
+        'Ñ' => 'N',
+        other => other,
+    };
+    match normalized {
         'A' => [14, 17, 17, 31, 17, 17, 17], 'B' => [30, 17, 17, 30, 17, 17, 30],
         'C' => [14, 17, 16, 16, 16, 17, 14], 'D' => [30, 17, 17, 17, 17, 17, 30],
         'E' => [31, 16, 16, 30, 16, 16, 31], 'F' => [31, 16, 16, 30, 16, 16, 16],

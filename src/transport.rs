@@ -1,8 +1,9 @@
 //! Adaptadores de transporte para a mesma máquina de protocolo.
 
 use crate::protocol::{
-    self, CMD_INSTANT_QUICK_MESSAGE, CMD_INSTANT_QUICK_MESSAGE_RESTART, CMD_OUT_QUICK_MESSAGE,
-    CMD_QUICK_MESSAGE, CMD_SET_CLOCK, Frame, FrameDecoder,
+    self, CMD_CLEAR_SLOTS, CMD_FULL_MESSAGE, CMD_INSTANT_QUICK_MESSAGE,
+    CMD_INSTANT_QUICK_MESSAGE_RESTART, CMD_OUT_QUICK_MESSAGE, CMD_QUICK_MESSAGE, CMD_SET_CLOCK,
+    Frame, FrameDecoder, FrameKind,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -182,6 +183,19 @@ fn receive_loop<T: Read + Write + ?Sized>(
                 let (_accepted, log, response_bytes) = match decoded {
                     Err(error) => (false, format!("Quadro rejeitado: {error:?}"), vec![protocol::NAK]),
                     Ok(frame) => {
+                        let proto = match frame.kind {
+                            FrameKind::Bcc => "BCC",
+                            FrameKind::Crc16 { .. } => "CRC16",
+                        };
+                        let preview_len = frame.data.len().min(64);
+                        let hex = protocol::format_hex(&frame.data[..preview_len]);
+                        let suffix = if frame.data.len() > preview_len { " …" } else { "" };
+                        let _ = events.send(WorkerEvent::Log(format!(
+                            "RX [{proto}] DEST={:02X} CMD={:02X}h LEN={} DATA=[{hex}{suffix}]",
+                            frame.destination,
+                            frame.command,
+                            frame.data.len()
+                        )));
                         let (accepted, log) = process_frame(&frame, panel_address, events);
                         let resp = protocol::build_response(&frame.kind, frame.command, accepted);
                         (accepted, log, resp)
@@ -207,28 +221,33 @@ fn process_frame(frame: &Frame, panel_address: u8, events: &Sender<WorkerEvent>)
         return (false, format!("Destino {:02X} diferente do painel {:02X}.", frame.destination, panel_address));
     }
     match frame.command {
-        CMD_QUICK_MESSAGE | CMD_INSTANT_QUICK_MESSAGE | CMD_INSTANT_QUICK_MESSAGE_RESTART => {
-            match protocol::quick_message_text(&frame.data) {
-                Some((text, repetitions)) => {
-                    let _ = events.send(WorkerEvent::ShowMessage { text, repetitions });
-                    let cmd_name = match frame.command {
-                        CMD_QUICK_MESSAGE => "QuickMessage (82h)",
-                        CMD_INSTANT_QUICK_MESSAGE => "InstantQuickMessage (A2h)",
-                        CMD_INSTANT_QUICK_MESSAGE_RESTART => "InstantQuickMessageRestart (92h)",
-                        _ => "Mensagem",
-                    };
-                    (true, format!("{cmd_name} aceito."))
-                }
-                None => (false, format!("Comando {:02X}h sem dados de mensagem válidos.", frame.command)),
+        CMD_QUICK_MESSAGE
+        | CMD_INSTANT_QUICK_MESSAGE
+        | CMD_INSTANT_QUICK_MESSAGE_RESTART
+        | CMD_FULL_MESSAGE => match protocol::decode_message(frame) {
+            Some((text, repetitions)) => {
+                let _ = events.send(WorkerEvent::ShowMessage { text: text.clone(), repetitions });
+                let cmd_name = match frame.command {
+                    CMD_QUICK_MESSAGE => "QuickMessage (82h)",
+                    CMD_INSTANT_QUICK_MESSAGE => "InstantQuickMessage (A2h)",
+                    CMD_INSTANT_QUICK_MESSAGE_RESTART => "InstantQuickMessageRestart (92h)",
+                    CMD_FULL_MESSAGE => "FullMessage (52h)",
+                    _ => "Mensagem",
+                };
+                (true, format!("{cmd_name} aceito -> \"{text}\""))
             }
-        }
-        CMD_OUT_QUICK_MESSAGE => {
+            None => (false, format!("Comando {:02X}h sem dados de mensagem válidos.", frame.command)),
+        },
+        CMD_OUT_QUICK_MESSAGE | CMD_CLEAR_SLOTS => {
             let _ = events.send(WorkerEvent::ClearQuickMessage);
-            (true, "OutQuickMessage aceito; mensagem rápida encerrada.".to_owned())
+            let msg = if frame.command == CMD_CLEAR_SLOTS {
+                "ClearSlots (84h) aceito; slots apagados."
+            } else {
+                "OutQuickMessage (83h) aceito; mensagem rápida encerrada."
+            };
+            (true, msg.to_owned())
         }
-        CMD_SET_CLOCK => {
-            (true, "SetClock aceito (CMD 88h).".to_owned())
-        }
+        CMD_SET_CLOCK => (true, "SetClock aceito (CMD 88h).".to_owned()),
         other => (false, format!("Comando {other:02X}h não implementado; NAK enviado.")),
     }
 }

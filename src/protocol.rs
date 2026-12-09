@@ -5,11 +5,16 @@ pub const STX: u8 = 0x02;
 pub const ETX: u8 = 0x03;
 pub const ACK: u8 = 0x06;
 pub const NAK: u8 = 0x15;
+
+pub const CMD_FULL_MESSAGE: u8 = 0x52;
 pub const CMD_QUICK_MESSAGE: u8 = 0x82;
 pub const CMD_OUT_QUICK_MESSAGE: u8 = 0x83;
+pub const CMD_CLEAR_SLOTS: u8 = 0x84;
+pub const CMD_SET_CLOCK: u8 = 0x88;
 pub const CMD_INSTANT_QUICK_MESSAGE_RESTART: u8 = 0x92;
 pub const CMD_INSTANT_QUICK_MESSAGE: u8 = 0xA2;
-pub const CMD_SET_CLOCK: u8 = 0x88;
+
+pub const CRC_ESCAPE: u8 = 0xAA;
 
 pub const MAX_BCC_DATA_LENGTH: usize = 240;
 pub const MAX_CRC_DATA_LENGTH: usize = 1024;
@@ -87,21 +92,16 @@ impl FrameDecoder {
                 break;
             }
 
-            // 1. Tenta decodificar como quadro CRC16 (Header 13 bytes: SOH STX sC sG sI dC dG dI cmd cur tot lenHi lenLo)
+            // 1. Tenta decodificar como quadro CRC16 completo
+            // Header 13 bytes: SOH STX sC sG sI dC dG dI cmd cur tot lenHi lenLo
             if self.buffer.len() >= 13 {
                 let n_data = ((self.buffer[11] as usize) << 8) | (self.buffer[12] as usize);
                 if n_data <= MAX_CRC_DATA_LENGTH {
                     let crc_frame_len = 16 + n_data; // 13 header + n_data + ETX(1) + CRC(2)
-                    if self.buffer.len() < crc_frame_len {
-                        // Quadro CRC16 ainda não terminou de chegar; aguarda próximos bytes
-                        // Só verifica BCC se o buffer for inconsistente com CRC
-                        let bcc_candidate_len = 7 + (self.buffer[4] as usize);
-                        if self.buffer.len() >= bcc_candidate_len && self.buffer[5 + (self.buffer[4] as usize)] == ETX {
-                            // Poderia ser BCC
-                        } else {
-                            break;
-                        }
-                    } else if self.buffer[13 + n_data] == ETX && crc16(&self.buffer[..crc_frame_len]) == 0 {
+                    if self.buffer.len() >= crc_frame_len
+                        && self.buffer[13 + n_data] == ETX
+                        && crc16(&self.buffer[..crc_frame_len]) == 0
+                    {
                         let packet: Vec<u8> = self.buffer.drain(..crc_frame_len).collect();
                         results.push(Ok(Frame {
                             destination: packet[7],
@@ -123,7 +123,7 @@ impl FrameDecoder {
                 }
             }
 
-            // 2. Tenta decodificar como quadro legado BCC (SOH STX DEST CMD LEN DATA ETX BCC)
+            // 2. Tenta decodificar como quadro legado BCC completo (SOH STX DEST CMD LEN DATA ETX BCC)
             let bcc_data_len = self.buffer[4] as usize;
             if bcc_data_len <= MAX_BCC_DATA_LENGTH {
                 let bcc_frame_len = 7 + bcc_data_len;
@@ -142,13 +142,19 @@ impl FrameDecoder {
                 }
             }
 
-            // Se o buffer não pôde ser resolvido como BCC nem CRC16:
-            // Se o buffer for menor que um quadro CRC completo potencial, aguarda
-            if self.buffer.len() >= 13 {
+            // 3. Verifica se pode ser quadro incompleto (fragmentado) aguardando mais bytes
+            let bcc_incomplete =
+                bcc_data_len <= MAX_BCC_DATA_LENGTH && self.buffer.len() < 7 + bcc_data_len;
+            let crc_incomplete = if self.buffer.len() < 13 {
+                // Classes CRC16 começam em 0x50 (COM) ou 0xAA+ (painéis); BCC usa dest 1..32
+                self.buffer[2] >= CLASS_COM
+            } else {
                 let n_data = ((self.buffer[11] as usize) << 8) | (self.buffer[12] as usize);
-                if n_data <= MAX_CRC_DATA_LENGTH && self.buffer.len() < 16 + n_data {
-                    break;
-                }
+                n_data <= MAX_CRC_DATA_LENGTH && self.buffer.len() < 16 + n_data
+            };
+
+            if bcc_incomplete || crc_incomplete {
+                break;
             }
 
             // Buffer com início inválido/corrompido: descarta SOH e reporta erro
@@ -225,8 +231,125 @@ pub fn build_response(kind: &FrameKind, command: u8, accepted: bool) -> Vec<u8> 
     }
 }
 
-/// Decodificação visual inicial: aceita ASCII e Latin-1 imprimível.
-pub fn quick_message_text(data: &[u8]) -> Option<(String, u8)> {
+/// Tabela de caracteres acentuados do protocolo Spider (Protocolo Spider CRC16 v1.04, pág. 7).
+fn decode_spider_accent(byte: u8) -> Option<char> {
+    match byte {
+        0x80 => Some('Ç'),
+        0x81 => Some('ç'),
+        0x82 => Some('À'),
+        0x83 => Some('Á'),
+        0x84 => Some('Â'),
+        0x85 => Some('Ã'),
+        0x86 => Some('É'),
+        0x87 => Some('Ê'),
+        0x88 => Some('Í'),
+        0x89 => Some('Ó'),
+        0x8A => Some('Ô'),
+        0x8B => Some('Õ'),
+        0x8C => Some('Ú'),
+        0x8D => Some('à'),
+        0x8E => Some('á'),
+        0x8F => Some('â'),
+        0x90 => Some('ã'),
+        0x91 => Some('é'),
+        0x92 => Some('ê'),
+        0x93 => Some('í'),
+        0x94 => Some('ó'),
+        0x95 => Some('ô'),
+        0x96 => Some('õ'),
+        0x97 => Some('ú'),
+        0x98 => Some('Ñ'),
+        0x99 => Some('ñ'),
+        _ => None,
+    }
+}
+
+/// Decodifica texto e duração/repetições a partir de um quadro Spider (CRC16 ou BCC).
+pub fn decode_message(frame: &Frame) -> Option<(String, u8)> {
+    match frame.kind {
+        FrameKind::Crc16 { .. } => {
+            let payload = if frame.command == CMD_FULL_MESSAGE {
+                // Header de Mensagem Completa (9 bytes): nMsg, nSlot, sizeHi, sizeLo, active, func, week, tOn, tOff
+                if frame.data.len() < 9 {
+                    return None;
+                }
+                let msg_size = ((frame.data[2] as usize) << 8) | (frame.data[3] as usize);
+                let end = (9 + msg_size).min(frame.data.len());
+                &frame.data[9..end]
+            } else {
+                frame.data.as_slice()
+            };
+            Some(decode_crc16_payload(payload))
+        }
+        FrameKind::Bcc => decode_bcc_payload(&frame.data),
+    }
+}
+
+/// Decodifica payload CRC16 ignorando comandos de formatação `0xAA <cmd> [param]`
+/// e traduzindo acentos Spider (`0x80..0x99`).
+fn decode_crc16_payload(payload: &[u8]) -> (String, u8) {
+    let mut repetitions: u8 = 0x30; // permanente por padrão
+    let mut result = String::new();
+    let mut i = 0;
+
+    while i < payload.len() {
+        let byte = payload[i];
+        if byte == CRC_ESCAPE {
+            if i + 1 >= payload.len() {
+                break;
+            }
+            let func = payload[i + 1];
+            match func {
+                // Funções de 3 bytes: 0xAA <func> <param>
+                0x0F | 0x18 | 0x22 | 0x26 | 0x40 => {
+                    i = (i + 3).min(payload.len());
+                }
+                // Time to live (Quick Message): 0xAA 0x39 <ciclos>
+                0x39 => {
+                    if i + 2 < payload.len() {
+                        let ttl = payload[i + 2];
+                        if ttl > 0 {
+                            repetitions = 0x30u8.saturating_add(ttl);
+                        }
+                    }
+                    i = (i + 3).min(payload.len());
+                }
+                // Troca de linha / cursor: separa blocos de texto caso já haja conteúdo
+                0x01..=0x04 | 0x23..=0x28 => {
+                    if !result.is_empty() && !result.ends_with(' ') && !result.ends_with('\n') {
+                        result.push(' ');
+                    }
+                    i += 2;
+                }
+                // Demais funções de 2 bytes: fontes (0x10..0x17), cores (0x70..0x79), efeitos, etc.
+                _ => {
+                    i += 2;
+                }
+            }
+            continue;
+        }
+
+        match byte {
+            b'\r' => {}
+            b'\n' => result.push('\n'),
+            0x20..=0x7e => result.push(byte as char),
+            0x80..=0x99 => {
+                if let Some(ch) = decode_spider_accent(byte) {
+                    result.push(ch);
+                }
+            }
+            0xa0..=0xff => result.push(char::from(byte)),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    (result.trim().to_owned(), repetitions)
+}
+
+/// Decodifica payload BCC legado: 1º byte é duração (`>= 0x30`, `0x30` = permanente),
+/// ignorando bytes de controle BCC (`0x00..0x0B` e `0x9A..0xD3`).
+fn decode_bcc_payload(data: &[u8]) -> Option<(String, u8)> {
     if data.is_empty() {
         return None;
     }
@@ -234,28 +357,68 @@ pub fn quick_message_text(data: &[u8]) -> Option<(String, u8)> {
     let (repetitions, text_slice) = if first_byte >= 0x30 {
         (first_byte, rest)
     } else if first_byte == 0 {
-        (0x30, rest) // 0 => permanente
+        (0x30, rest)
     } else {
-        // Formato sem prefixo explícito de repetições: exibe texto completo permanente
         (0x30, data)
     };
 
     let mut result = String::new();
-    for byte in text_slice {
-        match *byte {
+    for &byte in text_slice {
+        match byte {
             b'\r' => {}
             b'\n' => result.push('\n'),
-            0x20..=0x7e => result.push(*byte as char),
-            0xa0..=0xff => result.push(char::from(*byte)),
+            0x20..=0x7e => result.push(byte as char),
+            0x80..=0x99 => {
+                if let Some(ch) = decode_spider_accent(byte) {
+                    result.push(ch);
+                }
+            }
+            // Comandos de controle BCC (fontes 0x00..0x0B, efeitos/cores/cursor/velocidade/gráficos 0x9A..0xD3)
+            0x00..=0x0b | 0x9a..=0xd3 => {}
+            0xd4..=0xff => result.push(char::from(byte)),
             _ => {}
         }
     }
     Some((result, repetitions))
 }
 
+/// Formata slice de bytes em hexadecimal para logs de depuração.
+pub fn format_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_crc_frame(cmd: u8, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len();
+        let mut raw = vec![
+            SOH,
+            STX,
+            CLASS_COM,
+            0x01,
+            0x01,
+            CLASS_MSG,
+            0x00,
+            0x01,
+            cmd,
+            0x01,
+            0x01,
+            (len >> 8) as u8,
+            (len & 0xFF) as u8,
+        ];
+        raw.extend_from_slice(payload);
+        raw.push(ETX);
+        let crc = crc16(&raw);
+        raw.push((crc >> 8) as u8);
+        raw.push((crc & 0xFF) as u8);
+        raw
+    }
 
     #[test]
     fn test_crc16_calculation() {
@@ -277,15 +440,7 @@ mod tests {
     #[test]
     fn test_crc16_frame_decode() {
         let mut decoder = FrameDecoder::default();
-        // Frame do SpiderMessageEditor (dest_id = 1, cmd = 0x82)
-        let frame_bytes = [
-            0x01, 0x02, 0x50, 0x01, 0x01, 0xAA, 0x00, 0x01, 0x82, 0x01, 0x01, 0x00, 0x05, b'H',
-            b'E', b'L', b'L', b'O', 0x03,
-        ];
-        let crc = crc16(&frame_bytes);
-        let mut full = frame_bytes.to_vec();
-        full.push((crc >> 8) as u8);
-        full.push((crc & 0xFF) as u8);
+        let full = make_crc_frame(CMD_QUICK_MESSAGE, b"HELLO");
 
         let frames = decoder.push(&full);
         assert_eq!(frames.len(), 1);
@@ -306,6 +461,83 @@ mod tests {
                 tot_frames: 0x01,
             }
         );
+    }
+
+    #[test]
+    fn test_crc16_fragmented_under_13_bytes() {
+        let mut decoder = FrameDecoder::default();
+        let full = make_crc_frame(CMD_INSTANT_QUICK_MESSAGE, b"OK");
+
+        // Envia primeiro 8 bytes (< 13 bytes de header CRC16)
+        assert!(decoder.push(&full[..8]).is_empty());
+        // Envia o restante
+        let frames = decoder.push(&full[8..]);
+        assert_eq!(frames.len(), 1);
+        let frame = frames[0].as_ref().unwrap();
+        assert_eq!(frame.command, CMD_INSTANT_QUICK_MESSAGE);
+        assert_eq!(decode_message(frame), Some(("OK".to_owned(), 0x30)));
+    }
+
+    #[test]
+    fn test_crc16_editor_payload_strips_aa_controls() {
+        // Payload real gerado por DotPanel.GetMessageData() no SpiderMessageEditor:
+        // AA-27 (WriteUp) AA-70 (Red1) AA-11 (Font 5x7) AA-40-06 (Speed3) "TESTE"
+        let payload = [
+            0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x11, 0xAA, 0x40, 0x06, b'T', b'E', b'S', b'T', b'E',
+        ];
+        let mut decoder = FrameDecoder::default();
+        let raw = make_crc_frame(CMD_INSTANT_QUICK_MESSAGE, &payload);
+        let frames = decoder.push(&raw);
+        let frame = frames[0].as_ref().unwrap();
+        assert_eq!(decode_message(frame), Some(("TESTE".to_owned(), 0x30)));
+    }
+
+    #[test]
+    fn test_crc16_empty_editor_controls_produces_empty_text() {
+        // Sem texto digitado no DotPanel: só cabeçalho de formatação (antes gerava "'ªpªª@" -> 'P')
+        let payload = [0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x11, 0xAA, 0x40, 0x06];
+        let mut decoder = FrameDecoder::default();
+        let raw = make_crc_frame(CMD_INSTANT_QUICK_MESSAGE, &payload);
+        let frames = decoder.push(&raw);
+        let frame = frames[0].as_ref().unwrap();
+        assert_eq!(decode_message(frame), Some((String::new(), 0x30)));
+    }
+
+    #[test]
+    fn test_crc16_pdf_example_two_lines_and_accents() {
+        // Exemplo oficial do manual CRC16 v1.04 pág. 4 + acentos (pág. 7)
+        let mut payload = vec![
+            0xAA, 0x12, 0xAA, 0x70, 0xAA, 0x01, 0x20, 0x20, b'S', b'P', b'I', b'D', b'E', b'R',
+            0x20, 0xAA, 0x72, 0xAA, 0x24,
+        ];
+        payload.extend_from_slice(b"Tecnologia ");
+        payload.extend_from_slice(&[0x80, 0x85, 0x89]); // ÇÃÓ
+        payload.extend_from_slice(&[0x20, 0x20, 0x20]);
+
+        let mut decoder = FrameDecoder::default();
+        let raw = make_crc_frame(CMD_QUICK_MESSAGE, &payload);
+        let frames = decoder.push(&raw);
+        let frame = frames[0].as_ref().unwrap();
+        assert_eq!(
+            decode_message(frame),
+            Some(("SPIDER Tecnologia ÇÃÓ".to_owned(), 0x30))
+        );
+    }
+
+    #[test]
+    fn test_crc16_full_message_slot_52h() {
+        // Header 9B: nMsg=1, nSlot=1, size=14, active=1, func=0, week=0, tOn=0, tOff=0
+        let msg = [
+            0xAA, 0x27, 0xAA, 0x70, 0xAA, 0x11, 0xAA, 0x40, 0x06, b'S', b'L', b'O', b'T', b'1',
+        ];
+        let mut data = vec![0x01, 0x01, 0x00, msg.len() as u8, 0x01, 0x00, 0x00, 0x00, 0x00];
+        data.extend_from_slice(&msg);
+
+        let mut decoder = FrameDecoder::default();
+        let raw = make_crc_frame(CMD_FULL_MESSAGE, &data);
+        let frames = decoder.push(&raw);
+        let frame = frames[0].as_ref().unwrap();
+        assert_eq!(decode_message(frame), Some(("SLOT1".to_owned(), 0x30)));
     }
 
     #[test]
@@ -338,9 +570,10 @@ mod tests {
     fn test_bcc_frame_decode_and_response() {
         let mut decoder = FrameDecoder::default();
         // SOH STX DEST CMD LEN DATA ETX BCC
-        let payload = b"1OI";
+        // Payload BCC com duração 5s (0x35), cor amarela (0xB2) e acento Ç (0x80)
+        let payload = [0x35, 0xB2, b'A', 0x80, b'O'];
         let mut raw = vec![0x01, 0x02, 0x01, 0x82, payload.len() as u8];
-        raw.extend_from_slice(payload);
+        raw.extend_from_slice(&payload);
         raw.push(0x03);
         let checksum = bcc(&raw[1..]);
         raw.push(checksum);
@@ -351,33 +584,9 @@ mod tests {
         assert_eq!(frame.destination, 1);
         assert_eq!(frame.command, 0x82);
         assert_eq!(frame.kind, FrameKind::Bcc);
+        assert_eq!(decode_message(frame), Some(("AÇO".to_owned(), 0x35)));
 
         let resp = build_response(&frame.kind, frame.command, true);
         assert_eq!(resp, vec![0x06]);
-    }
-
-    #[test]
-    fn test_cmd_a2_instant_message() {
-        let mut decoder = FrameDecoder::default();
-        let payload = b"URGENTE";
-        let mut raw = vec![
-            SOH, STX, 0x50, 0x01, 0x01, 0xAA, 0x00, 0x01, CMD_INSTANT_QUICK_MESSAGE, 0x01, 0x01,
-            0x00, payload.len() as u8,
-        ];
-        raw.extend_from_slice(payload);
-        raw.push(ETX);
-        let crc = crc16(&raw);
-        raw.push((crc >> 8) as u8);
-        raw.push((crc & 0xFF) as u8);
-
-        let frames = decoder.push(&raw);
-        assert_eq!(frames.len(), 1);
-        let frame = frames[0].as_ref().unwrap();
-        assert_eq!(frame.command, CMD_INSTANT_QUICK_MESSAGE);
-        let resp = build_response(&frame.kind, frame.command, true);
-        assert_eq!(resp.len(), 17);
-        assert_eq!(resp[8], CMD_INSTANT_QUICK_MESSAGE);
-        assert_eq!(resp[13], ACK);
-        assert_eq!(crc16(&resp), 0x0000);
     }
 }
